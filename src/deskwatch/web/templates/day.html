@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% set page = 'today' if is_today else 'history' %}
+{% block title %}{{ 'Today' if is_today else day }} &middot; DeskWatch{% endblock %}
+
+{% block content %}
+  {% if is_today %}{% include "_live.html" %}{% endif %}
+
+  <div class="row" style="margin-bottom:20px">
+    <h1>{{ 'Today' if is_today else day.strftime('%A %d %B %Y') }}</h1>
+    <span style="flex:1"></span>
+    <a class="btn" href="/day/{{ prev_day }}">&larr; {{ prev_day }}</a>
+    {% if not is_today %}<a class="btn" href="/day/{{ next_day }}">{{ next_day }} &rarr;</a>{% endif %}
+    <a class="btn" href="/export.csv?day={{ day }}">Export CSV</a>
+  </div>
+
+  {% include "_day_body.html" %}
+{% endblock %}

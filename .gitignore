@@ -1,0 +1,38 @@
+# --- Never publish anything about the person being tracked -----------------
+# The data directory lives outside this repo by design (~/Library/Application
+# Support/DeskWatch), but these rules are a second line of defence in case
+# anyone ever points DESKWATCH_DATA_DIR at the working tree.
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+config.json
+logs/
+*.log
+deskwatch_*.csv
+
+# Zones describe the layout of a real room. Never commit them.
+zones.yaml
+zones.json
+
+# No frame is ever written to disk, but refuse to publish one regardless.
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.mp4
+*.avi
+*.mkv
+*.npy
+
+# --- Build / tooling -------------------------------------------------------
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.pt              # model weights: downloaded by `deskwatch setup`
+.claude/          # local editor/tooling settings
+.DS_Store

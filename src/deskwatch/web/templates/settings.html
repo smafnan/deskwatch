@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% set page = 'settings' %}
+{% block title %}Settings &middot; DeskWatch{% endblock %}
+
+{% block content %}
+  <h1 style="margin:0 0 20px">Settings</h1>
+  {% if message %}<div class="banner">{{ message }}</div>{% endif %}
+
+  <div class="panel">
+    <h2>What counts as what</h2>
+    <p class="small muted" style="margin:-6px 0 14px">
+      This is yours to decide, not the camera's. It is applied when a page is drawn, so
+      changing one recolours your whole history instantly.
+      <b>At desk defaults to neutral</b> because the camera genuinely cannot tell working
+      from browsing &mdash; they look identical. Set it to productive only if you mean it.
+    </p>
+    <table>
+      <thead><tr><th></th><th>Activity</th><th>Counts as</th><th></th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <form method="post" action="/mapping">
+            <td><span class="dot" style="background: {{ r.color }}"></span></td>
+            <td>{{ r.label }}</td>
+            <td>
+              <input type="hidden" name="activity" value="{{ r.activity }}">
+              <select name="mapping">
+                {% for m in ['productive','neutral','wasted','unknown'] %}
+                <option value="{{ m }}" {{ 'selected' if r.mapping == m }}>{{ m }}</option>
+                {% endfor %}
+              </select>
+            </td>
+            <td><button type="submit">Save</button></td>
+          </form>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="panel">
+    <h2>Zones</h2>
+    {% if zones %}
+    <table>
+      <thead><tr><th>Name</th><th>Type</th></tr></thead>
+      <tbody>
+        {% for z in zones %}<tr><td>{{ z.name }}</td><td class="muted">{{ z.kind }}</td></tr>{% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="empty">No zones drawn yet &mdash; most activities cannot be detected without them.</p>
+    {% endif %}
+    <p class="small" style="margin-top:14px">
+      To change zones, stop the tracker (it holds the camera) and run:
+    </p>
+    <p><code>uv run deskwatch calibrate</code></p>
+    <p class="small muted">Camera {{ config.camera_index }} &middot; data in <code>{{ data_dir }}</code></p>
+  </div>
+
+  <div class="panel">
+    <h2>Export</h2>
+    <form method="get" action="/export.csv" class="row">
+      <input type="date" name="day" value="{{ today }}">
+      <button type="submit">Download CSV</button>
+      <span class="small muted">Includes what the camera guessed vs what you corrected.</span>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>Delete data</h2>
+    <form method="post" action="/delete-day" class="row" style="margin-bottom:14px">
+      <input type="date" name="day_str" value="{{ today }}">
+      <input name="confirm" placeholder="type DELETE" required>
+      <button type="submit" class="danger">Delete that day</button>
+    </form>
+    <form method="post" action="/delete-all" class="row">
+      <input name="confirm" placeholder="type DELETE EVERYTHING" required style="min-width:220px">
+      <button type="submit" class="danger">Delete all history</button>
+    </form>
+    <p class="small muted" style="margin-bottom:0">There is no undo.</p>
+  </div>
+{% endblock %}

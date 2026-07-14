@@ -1,0 +1,268 @@
+"""Capture -> perceive -> classify -> FSM -> SQLite, end to end.
+
+The two YOLO models are stubbed (they would not recognise a synthetic rectangle),
+but every other layer is real: real frames, real frame statistics, real posture
+geometry, real activity rules, real state machine, real database.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from deskwatch import db
+from deskwatch.activities import Activity, DetectedObject, Person, ZoneKind
+from deskwatch.camera import CaptureThread, FakeCamera
+from deskwatch.config import Config
+from deskwatch.posture import Keypoint as K
+from deskwatch.posture import Posture, PostureResult
+from deskwatch.tracker import Tracker
+
+T0 = 1_700_000_000.0
+
+# Right half of the frame is the desk; left half is the bed.
+DESK = [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]]
+BED = [[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]]
+ZONES = [
+    {"name": "Desk", "kind": ZoneKind.DESK.value, "polygon": DESK},
+    {"name": "Bed", "kind": ZoneKind.BED.value, "polygon": BED},
+]
+
+
+class StubPerception:
+    """Reads the scripted scene straight off the frame's brightness pattern.
+
+    FakeCamera draws its "person" as a bright rectangle; we turn that into a
+    Person, a Posture and (optionally) a phone. That exercises everything from
+    the zone test onwards without needing YOLO to recognise a white box.
+    """
+
+    def __init__(self) -> None:
+        self.posture = Posture.SITTING
+        self.objects: list[DetectedObject] = []
+
+    def load(self) -> None:
+        pass
+
+    def perceive(self, frame):
+        gray = frame.mean(axis=2)
+        ys, xs = np.where(gray > 200)
+        if xs.size == 0:
+            return [], [], list(self.objects)
+
+        h, w = gray.shape
+        x1, x2 = float(xs.min()) / w, float(xs.max()) / w
+        y1, y2 = float(ys.min()) / h, float(ys.max()) / h
+        cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+
+        # A skeleton whose wrists sit at the body centre, so an object placed
+        # there counts as "in hand".
+        kps = [K(cx, y1, 0.9)] * 5
+        kps += [K(cx - 0.04, cy - 0.1, 0.9), K(cx + 0.04, cy - 0.1, 0.9)]  # shoulders
+        kps += [K(cx - 0.05, cy, 0.9), K(cx + 0.05, cy, 0.9)]              # elbows
+        kps += [K(cx, cy, 0.9), K(cx, cy, 0.9)]                            # wrists
+        kps += [K(cx, cy + 0.1, 0.9)] * 6
+
+        person = Person(x1, y1, x2, y2, 0.9, tuple(kps))
+        return [person], [PostureResult(self.posture, 0.85)], list(self.objects)
+
+
+class NoHotkey:
+    active = False
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+def make_tracker(tmp_path, script):
+    config = Config(zones=list(ZONES))
+    fake = FakeCamera(script)
+    perception = StubPerception()
+    tracker = Tracker(
+        tmp_path, config, source=fake, perception=perception, hotkey=NoHotkey()
+    )
+    # Drive capture by hand: FakeCamera has no frame rate, so a real capture
+    # thread would burn the whole script in milliseconds.
+    tracker.capture = CaptureThread(fake)
+    tracker.frame_timeout = 0.001
+    fake.open()
+    return tracker, fake, perception
+
+
+def drive(tracker, fake, ticks, start=T0):
+    for i in range(ticks):
+        frame = fake.read()
+        if frame is not None:
+            tracker.capture.queue.put(frame)
+        tracker._tick(start + i)
+    return start + ticks - 1
+
+
+def activities(conn):
+    return [r["activity"] for r in db.segments_between(conn, T0 - 1, T0 + 100_000)]
+
+
+# --------------------------------------------------------------------------
+
+
+def test_sitting_in_the_desk_zone_records_at_desk(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 120)
+    try:
+        drive(tracker, fake, 120)
+        assert tracker.fsm.state is Activity.AT_DESK
+    finally:
+        tracker.conn.close()
+
+
+def test_lying_still_in_the_bed_zone_becomes_sleeping(tmp_path):
+    # FakeCamera draws "person_in_room" on the left, which is the bed zone.
+    tracker, fake, perception = make_tracker(tmp_path, ["person_in_room"] * 400)
+    perception.posture = Posture.LYING
+    try:
+        drive(tracker, fake, 400)
+        # Under 5 minutes of stillness it is "in bed awake"; past it, sleeping.
+        assert tracker.fsm.state is Activity.SLEEPING
+    finally:
+        tracker.conn.close()
+
+
+def test_lying_in_bed_is_not_called_sleeping_too_early(tmp_path):
+    tracker, fake, perception = make_tracker(tmp_path, ["person_in_room"] * 120)
+    perception.posture = Posture.LYING
+    try:
+        drive(tracker, fake, 120)
+        assert tracker.fsm.state is Activity.IN_BED_AWAKE
+    finally:
+        tracker.conn.close()
+
+
+def test_a_phone_in_hand_in_bed_beats_sleeping(tmp_path):
+    tracker, fake, perception = make_tracker(tmp_path, ["person_in_room"] * 400)
+    perception.posture = Posture.LYING
+    # Place the phone at the body centre, where the stub puts the wrists.
+    perception.objects = [DetectedObject("cell_phone", 0.23, 0.48, 0.27, 0.52, 0.7)]
+    try:
+        drive(tracker, fake, 400)
+        assert tracker.fsm.state is Activity.ON_PHONE
+        assert Activity.SLEEPING.value not in activities(tracker.conn)
+    finally:
+        tracker.conn.close()
+
+
+def test_an_empty_room_becomes_away(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["empty"] * 120)
+    try:
+        drive(tracker, fake, 120)
+        assert tracker.fsm.state is Activity.AWAY
+    finally:
+        tracker.conn.close()
+
+
+def test_segments_are_written_contiguously(tmp_path):
+    script = ["person_at_desk"] * 300 + ["empty"] * 200 + ["person_at_desk"] * 100
+    tracker, fake, _ = make_tracker(tmp_path, script)
+    try:
+        drive(tracker, fake, len(script))
+        from deskwatch.fsm import flush
+
+        tracker.fsm, tail = flush(tracker.fsm, T0 + len(script))
+        for seg in tail:
+            tracker._store(seg)
+
+        rows = db.segments_between(tracker.conn, T0 - 1, T0 + 100_000)
+        assert [r["activity"] for r in rows][0] == Activity.AT_DESK.value
+        assert Activity.AWAY.value in [r["activity"] for r in rows]
+        for a, b in zip(rows, rows[1:]):
+            assert a["end_utc"] == b["start_utc"], "no gaps, no overlaps"
+    finally:
+        tracker.conn.close()
+
+
+def test_a_covered_lens_pauses_and_never_reads_as_away(tmp_path):
+    script = ["person_at_desk"] * 60 + ["black"] * 120 + ["person_at_desk"] * 60
+    tracker, fake, _ = make_tracker(tmp_path, script)
+    try:
+        drive(tracker, fake, len(script))
+        assert tracker.fsm.state is Activity.AT_DESK  # auto-resumed
+
+        acts = activities(tracker.conn)
+        assert Activity.PAUSED.value in acts
+        assert Activity.AWAY.value not in acts
+    finally:
+        tracker.conn.close()
+
+
+def test_a_dark_room_is_unobserved_not_sleeping(tmp_path):
+    """Darkness is absence of data. Calling it sleep would invent activity."""
+    script = ["person_at_desk"] * 60 + ["dim"] * 200
+    tracker, fake, _ = make_tracker(tmp_path, script)
+    try:
+        drive(tracker, fake, len(script))
+        assert tracker.fsm.state is Activity.UNOBSERVED
+        acts = activities(tracker.conn)
+        assert Activity.SLEEPING.value not in acts
+        assert Activity.AWAY.value not in acts
+    finally:
+        tracker.conn.close()
+
+
+def test_status_row_explains_itself(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        drive(tracker, fake, 40)
+        st = db.read_status(tracker.conn)
+        assert st["state"] == Activity.AT_DESK.value
+        assert st["posture"] == "sitting"
+        assert "Desk" in st["zones"]
+        assert st["raw_reason"], "the UI shows this; it must never be empty"
+        assert 0 < st["raw_confidence"] <= 1
+    finally:
+        tracker.conn.close()
+
+
+def test_pause_command_releases_the_camera(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 200)
+    try:
+        drive(tracker, fake, 30)
+        db.push_command(tracker.conn, "pause")
+        tracker._tick(T0 + 30)
+
+        assert tracker.paused is True
+        assert fake._open is False, "the camera device must actually be released"
+        assert tracker.fsm.state is Activity.PAUSED
+
+        db.push_command(tracker.conn, "resume")
+        tracker._tick(T0 + 31)
+        assert tracker.paused is False
+    finally:
+        tracker.capture.stop()
+        tracker.conn.close()
+
+
+def test_a_dead_camera_is_not_recorded_as_away(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 30)
+    try:
+        drive(tracker, fake, 30)
+        beats_before = db.last_heartbeat(tracker.conn)
+
+        for i in range(30, 400):  # camera yields nothing from here on
+            tracker._tick(T0 + i)
+
+        assert tracker.fsm.state is Activity.AT_DESK  # the FSM never ticked
+        assert Activity.AWAY.value not in activities(tracker.conn)
+        # No heartbeats written, so the span renders as "tracker off".
+        assert db.last_heartbeat(tracker.conn) == beats_before
+    finally:
+        tracker.conn.close()
+
+
+def test_capture_drops_the_oldest_frame_and_never_blocks():
+    fake = FakeCamera(["person_at_desk"] * 10)
+    fake.open()
+    capture = CaptureThread(fake)
+    for _ in range(10):
+        capture._offer(np.zeros((4, 4, 3), dtype=np.uint8))
+    assert capture.queue.qsize() == 2  # maxsize is 2; it never grows

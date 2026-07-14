@@ -1,0 +1,32 @@
+{# One segment, with a one-click correction menu. Your answer always wins. #}
+<div class="session" id="segment-{{ seg.id }}">
+  <span class="dot" style="background: {{ seg.color }}"></span>
+  <span class="when">{{ seg.start_clock }} &ndash; {{ seg.end_clock }}</span>
+  <span class="dur">{{ seg.human }}</span>
+
+  <span class="tag" style="background: {{ seg.color }}22; color: {{ seg.color }}">
+    {{ seg.label }}
+  </span>
+
+  {% if seg.corrected %}
+  <span class="muted small">you fixed this</span>
+  {% elif seg.confidence < 0.65 %}
+  <span class="muted small">{{ (seg.confidence * 100)|round|int }}% sure</span>
+  {% endif %}
+
+  <details class="fix">
+    <summary>Not right?</summary>
+    <div class="chips">
+      {% for a in correctable %}
+      {% if a != seg.activity %}
+      <form hx-post="/correct" hx-target="#day-body" hx-swap="outerHTML" style="display:inline">
+        <input type="hidden" name="segment_id" value="{{ seg.id }}">
+        <input type="hidden" name="activity" value="{{ a }}">
+        <input type="hidden" name="day_str" value="{{ day }}">
+        <button class="chip" type="submit">{{ activity_labels[a] }}</button>
+      </form>
+      {% endif %}
+      {% endfor %}
+    </div>
+  </details>
+</div>

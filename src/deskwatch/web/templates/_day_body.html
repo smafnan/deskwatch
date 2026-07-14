@@ -1,0 +1,95 @@
+{# The whole day. Re-rendered after any correction, and polled while it is today. #}
+<div id="day-body"
+     {% if is_today %}hx-get="/partials/day/{{ day }}" hx-trigger="every 30s" hx-swap="outerHTML"{% endif %}>
+
+  <div class="panel">
+    <h2>How the day went</h2>
+    {% if rollup.accounted_s > 0 %}
+    <div class="split">
+      {% for b in buckets %}
+      {% if b.seconds > 0 %}
+      <div style="background: {{ b.color }}; flex: {{ b.seconds }}"
+           title="{{ b.name }}: {{ b.human }}"></div>
+      {% endif %}
+      {% endfor %}
+    </div>
+    <div class="totals">
+      {% for b in buckets %}
+      <span class="total">
+        <span class="dot" style="background: {{ b.color }}"></span>
+        <span class="k">{{ b.name|capitalize }}</span>
+        <span class="v">{{ b.human }}</span>
+        <span class="muted small">{{ b.pct|round|int }}%</span>
+      </span>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="empty">Nothing recorded yet today.</p>
+    {% endif %}
+    <p class="small muted" style="margin:14px 0 0">
+      {% if unknown_s > 0 %}<b>{{ unknown_human }}</b> was paused, dark or unrecognisable
+      &mdash; it is not counted as productive or wasted.{% endif %}
+      {% if off_human != '0 s' %} The tracker was off for <b>{{ off_human }}</b>.{% endif %}
+      Desk time counts as <i>neutral</i> by default: the camera cannot tell working from
+      browsing. Change that in <a href="/settings">Settings</a>.
+    </p>
+  </div>
+
+  {% if uncertain %}
+  <div class="panel">
+    <h2>Check these &mdash; {{ uncertain|length }}</h2>
+    <p class="small muted" style="margin:-6px 0 12px">
+      The camera was unsure about these, or they are activities it is not reliable at.
+      One click fixes it, and your answer is final.
+    </p>
+    {% for s in uncertain[:8] %}
+    {% with seg = s %}{% include "_segment_row.html" %}{% endwith %}
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <div class="panel">
+    <h2>Timeline</h2>
+    <div class="timeline">
+      {% for b in bars %}
+      <div class="seg"
+           style="left: {{ '%.4f'|format(b.left) }}%; width: {{ '%.4f'|format(b.width) }}%; background: {{ b.color }}"
+           title="{{ b.title }}"></div>
+      {% endfor %}
+    </div>
+    <div class="ticks">
+      {% for h in ['00','03','06','09','12','15','18','21','24'] %}<span>{{ h }}</span>{% endfor %}
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>Where the time went</h2>
+    {% for r in breakdown %}
+    <div class="brow">
+      <span class="dot" style="background: {{ r.color }}"></span>
+      <span class="bname">{{ r.label }}</span>
+      <span class="bbar"><span style="width: {{ r.pct }}%; background: {{ r.color }}"></span></span>
+      <span class="bval">{{ r.human }}</span>
+      <span class="btag {{ r.mapping }}">{{ r.mapping }}</span>
+    </div>
+    {% else %}
+    <p class="empty">No activities recorded yet.</p>
+    {% endfor %}
+  </div>
+
+  <div class="panel">
+    <h2>
+      Everything, in order
+      {% if total %}
+      <span class="muted small" style="text-transform:none; letter-spacing:0">
+        &mdash; you corrected {{ corrected }} of {{ total }} segments today
+      </span>
+      {% endif %}
+    </h2>
+    {% for s in segments %}
+    {% with seg = s %}{% include "_segment_row.html" %}{% endwith %}
+    {% else %}
+    <p class="empty">Nothing recorded on this day.</p>
+    {% endfor %}
+  </div>
+</div>

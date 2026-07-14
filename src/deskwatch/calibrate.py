@@ -1,0 +1,306 @@
+"""`deskwatch calibrate` -- pick a camera, then draw and name your zones.
+
+Zones are what make activity detection honest. "Lying down in the bed zone" is a
+fact; "asleep" without a bed zone would be a guess. Draw as many as you like.
+
+Frames are encoded to JPEG **in memory** and handed to the browser as base64 data
+URIs; no image is ever written to disk, and the reference frame lives only in
+this process's memory.
+"""
+
+from __future__ import annotations
+
+import base64
+import threading
+import time
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from . import camera as cam
+from . import paths
+from .activities import ZONE_LABELS, ZoneKind
+from .config import Config
+
+_CSS = """
+:root { color-scheme: dark; }
+body { font-family: -apple-system, system-ui, sans-serif; background:#0d1117; color:#e6edf3;
+       margin:0; padding:28px; }
+h1 { font-size:20px; margin:0 0 4px; }
+p.sub { color:#8b949e; margin:0 0 20px; max-width:70ch; }
+.grid { display:flex; flex-wrap:wrap; gap:16px; }
+.cardimg { border:2px solid #30363d; border-radius:10px; overflow:hidden; background:#161b22;
+           cursor:pointer; }
+.cardimg:hover { border-color:#58a6ff; }
+.cardimg img { display:block; width:320px; }
+.cardimg .cap { padding:8px 12px; font-size:13px; }
+button { background:#21262d; color:#e6edf3; border:1px solid #30363d; border-radius:8px;
+         padding:9px 14px; font-size:14px; cursor:pointer; font-family:inherit; }
+button.primary { background:#238636; border-color:#238636; color:#fff; font-weight:600; }
+button:disabled { opacity:.45; cursor:not-allowed; }
+select, input { background:#0d1117; border:1px solid #30363d; color:#e6edf3; border-radius:8px;
+                padding:9px 10px; font-size:14px; font-family:inherit; }
+.bar { display:flex; gap:10px; align-items:center; margin:14px 0; flex-wrap:wrap; }
+canvas { border-radius:10px; cursor:crosshair; max-width:100%; border:1px solid #30363d; }
+table { border-collapse:collapse; margin-top:14px; font-size:14px; width:100%; max-width:620px; }
+td, th { text-align:left; padding:8px 10px; border-bottom:1px solid #30363d; }
+th { color:#8b949e; font-size:12px; text-transform:uppercase; }
+.pill { display:inline-block; width:12px; height:12px; border-radius:3px; }
+.muted { color:#8b949e; font-size:13px; }
+"""
+
+#: One colour per zone, so the overlay is readable.
+ZONE_COLORS = [
+    "#58a6ff", "#3fb950", "#d29922", "#f85149",
+    "#a371f7", "#39c5cf", "#db6d28", "#db61a2",
+]
+
+
+def _jpeg_data_uri(frame) -> str:
+    """Encode a frame to a base64 JPEG in memory. Never touches the disk."""
+    import cv2
+
+    ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not ok:
+        raise RuntimeError("could not encode frame")
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _snapshot(index: int):
+    c = cam.Camera(index)
+    try:
+        if not c.open():
+            return None
+        frame = None
+        for _ in range(3):  # let auto-exposure settle
+            frame = c.read()
+            time.sleep(0.1)
+        return frame
+    finally:
+        c.release()
+
+
+class ZonePayload(BaseModel):
+    zones: list[dict]
+
+
+def run(data_dir_override: str | None = None) -> int:
+    import uvicorn
+
+    data_dir = paths.ensure_data_dir(data_dir_override)
+    config = Config.load(data_dir)
+
+    print("Probing cameras 0-5 ...")
+    candidates: dict[int, str] = {}
+    for index in range(6):
+        frame = _snapshot(index)
+        if frame is not None:
+            candidates[index] = _jpeg_data_uri(frame)
+            print(f"  camera {index}: ok")
+
+    if not candidates:
+        print("No cameras found.\n" + cam.PERMISSION_HELP)
+        return 1
+
+    app = FastAPI()
+    state: dict = {"index": None, "done": False}
+    shutdown = threading.Event()
+
+    kinds_json = ",".join(
+        f'{{"value":"{k.value}","label":"{ZONE_LABELS[k.value]}"}}' for k in ZoneKind
+    )
+    colors_json = ",".join(f'"{c}"' for c in ZONE_COLORS)
+
+    @app.get("/", response_class=HTMLResponse)
+    def pick_camera() -> str:
+        cards = "".join(
+            f'<a class="cardimg" href="/zones/{i}"><img src="{uri}">'
+            f'<div class="cap">Camera {i}</div></a>'
+            for i, uri in candidates.items()
+        )
+        return f"""<!doctype html><meta charset="utf-8"><title>DeskWatch calibration</title>
+<style>{_CSS}</style>
+<h1>Step 1 of 2 &mdash; pick your camera</h1>
+<p class="sub">Click the view that shows the room you want tracked. These snapshots
+exist only in memory and are never saved.</p>
+<div class="grid">{cards}</div>"""
+
+    @app.get("/zones/{index}", response_class=HTMLResponse)
+    def draw_zones(index: int) -> str:
+        frame = _snapshot(index)
+        if frame is None:
+            return '<p>Could not read from that camera. <a href="/">Go back</a></p>'
+        state["index"] = index
+        uri = _jpeg_data_uri(frame)
+        h, w = frame.shape[:2]
+        del frame
+
+        existing = config.zones or []
+        return f"""<!doctype html><meta charset="utf-8"><title>DeskWatch calibration</title>
+<style>{_CSS}</style>
+<h1>Step 2 of 2 &mdash; draw your zones</h1>
+<p class="sub">
+Zones are how activities get detected honestly. Click points around an area, name it,
+pick what it is, and add it. <b>Bed</b> + lying down = sleeping. <b>Prayer mat</b> +
+kneeling = praying. <b>Desk</b> + sitting = at desk. Without zones, only
+<i>away</i>, <i>moving about</i> and <i>on phone</i> can be detected.
+</p>
+
+<div class="bar">
+  <input id="zname" placeholder="Zone name (e.g. My desk)" size="22">
+  <select id="zkind"></select>
+  <button class="primary" id="add" disabled>Add zone</button>
+  <button id="undo">Undo point</button>
+  <button id="clear">Clear points</button>
+  <span class="muted" id="msg"></span>
+</div>
+
+<canvas id="c" width="{w}" height="{h}"></canvas>
+
+<table>
+  <thead><tr><th></th><th>Name</th><th>Type</th><th></th></tr></thead>
+  <tbody id="zlist"></tbody>
+</table>
+
+<div class="bar">
+  <button class="primary" id="save">Save and finish</button>
+  <span class="muted">You can re-run calibrate any time to change these.</span>
+</div>
+
+<script>
+const KINDS = [{kinds_json}];
+const COLORS = [{colors_json}];
+const W = {w}, H = {h};
+let zones = {existing!r}.length ? {existing} : [];
+let pts = [];
+
+const img = new Image();
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const sel = document.getElementById('zkind');
+KINDS.forEach(k => {{
+  const o = document.createElement('option');
+  o.value = k.value; o.textContent = k.label; sel.appendChild(o);
+}});
+img.onload = draw;
+img.src = "{uri}";
+
+function poly(points, color, fill) {{
+  if (!points.length) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0][0]*W, points[0][1]*H);
+  for (const p of points.slice(1)) ctx.lineTo(p[0]*W, p[1]*H);
+  if (points.length > 2) ctx.closePath();
+  ctx.fillStyle = fill; ctx.strokeStyle = color; ctx.lineWidth = 3;
+  if (points.length > 2) ctx.fill();
+  ctx.stroke();
+  for (const p of points) {{
+    ctx.beginPath(); ctx.arc(p[0]*W, p[1]*H, 5, 0, 6.284);
+    ctx.fillStyle = '#fff'; ctx.fill();
+  }}
+}}
+
+function draw() {{
+  ctx.drawImage(img, 0, 0, W, H);
+  zones.forEach((z, i) => {{
+    const c = COLORS[i % COLORS.length];
+    poly(z.polygon, c, c + '44');
+    if (z.polygon.length) {{
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 16px sans-serif';
+      ctx.fillText(z.name, z.polygon[0][0]*W + 8, z.polygon[0][1]*H - 8);
+    }}
+  }});
+  poly(pts, '#ffffff', 'rgba(255,255,255,0.25)');
+  renderList();
+}}
+
+function renderList() {{
+  const tb = document.getElementById('zlist');
+  tb.innerHTML = '';
+  zones.forEach((z, i) => {{
+    const tr = document.createElement('tr');
+    const c = COLORS[i % COLORS.length];
+    tr.innerHTML = `<td><span class="pill" style="background:${{c}}"></span></td>` +
+      `<td>${{z.name}}</td><td class="muted">${{z.kind}}</td>` +
+      `<td><button data-i="${{i}}" class="del">Remove</button></td>`;
+    tb.appendChild(tr);
+  }});
+  tb.querySelectorAll('.del').forEach(b => b.onclick = () => {{
+    zones.splice(+b.dataset.i, 1); draw();
+  }});
+}}
+
+cv.addEventListener('click', e => {{
+  const r = cv.getBoundingClientRect();
+  // Normalised 0-1, so the zone survives a resolution change.
+  pts.push([(e.clientX - r.left)/r.width, (e.clientY - r.top)/r.height]);
+  document.getElementById('add').disabled = pts.length < 3;
+  draw();
+}});
+document.getElementById('undo').onclick = () => {{
+  pts.pop(); document.getElementById('add').disabled = pts.length < 3; draw();
+}};
+document.getElementById('clear').onclick = () => {{
+  pts = []; document.getElementById('add').disabled = true; draw();
+}};
+document.getElementById('add').onclick = () => {{
+  const name = document.getElementById('zname').value.trim() || sel.selectedOptions[0].textContent;
+  zones.push({{name: name, kind: sel.value, polygon: pts}});
+  pts = [];
+  document.getElementById('zname').value = '';
+  document.getElementById('add').disabled = true;
+  draw();
+}};
+document.getElementById('save').onclick = async () => {{
+  const res = await fetch('/save', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}},
+    body: JSON.stringify({{zones: zones}})
+  }});
+  document.getElementById('msg').textContent = res.ok
+    ? 'Saved. You can close this tab.' : 'Save failed.';
+}};
+</script>"""
+
+    @app.post("/save")
+    def save(payload: ZonePayload) -> JSONResponse:
+        clean = [
+            {
+                "name": str(z["name"])[:40],
+                "kind": z["kind"],
+                "polygon": [[float(x), float(y)] for x, y in z["polygon"]],
+            }
+            for z in payload.zones
+            if len(z.get("polygon", [])) >= 3
+        ]
+        config.camera_index = int(state["index"])
+        config.zones = clean
+        config.save(data_dir)
+        state["done"] = True
+        shutdown.set()
+        return JSONResponse({"ok": True, "zones": len(clean)})
+
+    host, port = config.web_host, config.web_port
+    print(f"\nOpen http://{host}:{port} in your browser to finish calibration.")
+
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=host, port=port, log_level="warning")
+    )
+
+    def watch() -> None:
+        shutdown.wait()
+        time.sleep(0.5)  # let the browser get its 200 back
+        server.should_exit = True
+
+    threading.Thread(target=watch, daemon=True).start()
+    server.run()
+
+    if not state["done"]:
+        print("Calibration cancelled; nothing was changed.")
+        return 1
+
+    print(f"\nSaved camera {config.camera_index} and {len(config.zones)} zone(s):")
+    for z in config.zones:
+        print(f"  {z['name']}  ({z['kind']})")
+    print("\nNext: uv run deskwatch start")
+    return 0

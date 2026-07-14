@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% set page = 'history' %}
+{% block title %}History &middot; DeskWatch{% endblock %}
+
+{% block content %}
+  <div class="row" style="margin-bottom:20px">
+    <h1>History</h1>
+    <span style="flex:1"></span>
+    <form method="get" action="/history" class="row">
+      <input type="date" name="day" value="{{ day }}">
+      <button type="submit">Show week</button>
+    </form>
+  </div>
+
+  <div class="panel">
+    <h2>Seven days to {{ day }}</h2>
+    <table>
+      <thead>
+        <tr><th>Day</th><th>Productive</th><th>Neutral</th><th>Wasted</th>
+            <th>Most of the day</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for r in week %}
+        <tr>
+          <td>{{ r.day.strftime('%a %d %b') }}</td>
+          <td style="color: var(--green)">{{ r.productive }}</td>
+          <td style="color: var(--amber)">{{ r.neutral }}</td>
+          <td style="color: var(--red)">{{ r.wasted }}</td>
+          <td class="muted">{{ r.top or '&mdash;' }}</td>
+          <td><a href="/day/{{ r.day }}">open</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

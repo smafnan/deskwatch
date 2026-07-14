@@ -1,0 +1,62 @@
+{# Polled every 2 s. Swaps itself out, so the trigger lives on the root node. #}
+<div id="live" hx-get="/partials/live" hx-trigger="every 2s" hx-swap="outerHTML">
+
+  {% if not live.calibrated %}
+  <div class="banner">
+    <b>Draw your zones.</b> Without them only <i>away</i>, <i>moving about</i> and
+    <i>on phone</i> can be detected &mdash; no sleeping, no desk, no praying, no cooking.
+    Stop the tracker and run <code>uv run deskwatch calibrate</code>.
+  </div>
+  {% endif %}
+
+  {% if live.stale %}
+  <div class="banner bad">
+    <b>Tracker is not running.</b> This time shows as <i>tracker off</i>, not as away.
+    Start it with <code>uv run deskwatch start</code>.
+  </div>
+  {% elif live.camera == 'disconnected' %}
+  <div class="banner bad">
+    <b>Camera disconnected.</b> Retrying. Nothing is being recorded as away meanwhile.
+  </div>
+  {% endif %}
+
+  <div class="panel">
+    <div class="live">
+      <span class="dot big" style="background: {{ live.color }}"></span>
+      <div>
+        <div class="state">{{ live.label }}</div>
+        <div class="since">
+          {% if live.since %}since {{ live.since }} &middot; {{ live.duration }}{% else %}&mdash;{% endif %}
+        </div>
+        {% if live.confirming and live.raw %}
+        {# The camera and the committed state disagree: the dwell window has not
+           decided yet. Say so rather than showing a state we have not committed. #}
+        <div class="confirming">Now seeing: {{ live.raw_label }} &mdash; confirming&hellip;</div>
+        {% endif %}
+      </div>
+
+      <span class="spacer"></span>
+
+      <form hx-post="/command/{{ 'resume' if live.paused else 'pause' }}"
+            hx-target="#live" hx-swap="outerHTML">
+        <button type="submit" class="{{ 'primary' if live.paused }}">
+          {{ 'Resume' if live.paused else 'Pause' }}
+        </button>
+      </form>
+    </div>
+
+    {% if not live.stale and not live.paused and live.reason %}
+    <div class="why">
+      <b>Why:</b> {{ live.reason }}
+      &middot; {{ (live.confidence * 100)|round|int }}% sure
+      {% if live.posture and live.posture != '-' %}&middot; posture: {{ live.posture }}{% endif %}
+      {% if live.zones %}&middot; zone: {{ live.zones }}{% endif %}
+      {% if live.objects %}&middot; sees: {{ live.objects }}{% endif %}
+    </div>
+    {% endif %}
+
+    {% if live.paused %}
+    <div class="why">The camera has been released, so another app can use it now.</div>
+    {% endif %}
+  </div>
+</div>
