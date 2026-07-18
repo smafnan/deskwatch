@@ -37,9 +37,11 @@
 
       <span class="spacer"></span>
 
+      {# The stable id matters: this fragment is replaced every 2 s, and htmx
+         restores keyboard focus after a swap only to an element with an id. #}
       <form hx-post="/command/{{ 'resume' if live.paused else 'pause' }}"
             hx-target="#live" hx-swap="outerHTML">
-        <button type="submit" class="{{ 'primary' if live.paused }}">
+        <button type="submit" id="pause-toggle" class="{{ 'primary' if live.paused }}">
           {{ 'Resume' if live.paused else 'Pause' }}
         </button>
       </form>

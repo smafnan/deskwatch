@@ -8,7 +8,6 @@ geometry, real activity rules, real state machine, real database.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from deskwatch import db
 from deskwatch.activities import Activity, DetectedObject, Person, ZoneKind
@@ -175,7 +174,7 @@ def test_segments_are_written_contiguously(tmp_path):
         rows = db.segments_between(tracker.conn, T0 - 1, T0 + 100_000)
         assert [r["activity"] for r in rows][0] == Activity.AT_DESK.value
         assert Activity.AWAY.value in [r["activity"] for r in rows]
-        for a, b in zip(rows, rows[1:]):
+        for a, b in zip(rows, rows[1:], strict=False):
             assert a["end_utc"] == b["start_utc"], "no gaps, no overlaps"
     finally:
         tracker.conn.close()
@@ -266,3 +265,42 @@ def test_capture_drops_the_oldest_frame_and_never_blocks():
     for _ in range(10):
         capture._offer(np.zeros((4, 4, 3), dtype=np.uint8))
     assert capture.queue.qsize() == 2  # maxsize is 2; it never grows
+
+
+def test_the_hotkey_works_from_a_foreign_thread(tmp_path):
+    """Regression: the hotkey fires on pynput's listener thread. Routing it
+    through the tracker's SQLite connection raised ProgrammingError on every
+    press (sqlite3 objects are bound to their creating thread), which the
+    hotkey wrapper swallowed -- the advertised feature silently never worked.
+    The toggle must be thread-safe and must actually pause the tracker."""
+    import threading
+
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        drive(tracker, fake, 10)
+        assert tracker.paused is False
+
+        errors: list[BaseException] = []
+
+        def press():
+            try:
+                tracker.toggle_pause()
+            except BaseException as exc:  # noqa: BLE001 - the assertion IS the test
+                errors.append(exc)
+
+        t = threading.Thread(target=press)
+        t.start()
+        t.join()
+        assert errors == [], f"hotkey raised from its thread: {errors}"
+
+        tracker._tick(T0 + 10)
+        assert tracker.paused is True, "the press must take effect on the next tick"
+
+        t = threading.Thread(target=press)
+        t.start()
+        t.join()
+        tracker._tick(T0 + 11)
+        assert tracker.paused is False, "a second press must resume"
+    finally:
+        tracker.capture.stop()
+        tracker.conn.close()

@@ -13,9 +13,9 @@ lying down or kneeling -- and that, combined with *where* you are, is what makes
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Sequence
 
 # COCO-17 keypoint order, as emitted by YOLO pose models.
 NOSE = 0
@@ -173,7 +173,3 @@ def shoulder_width(keypoints: Sequence[Keypoint]) -> float | None:
     if left is None or right is None:
         return None
     return math.hypot(left.x - right.x, left.y - right.y)
-
-
-def head_point(keypoints: Sequence[Keypoint]) -> Keypoint | None:
-    return _get(keypoints, NOSE)

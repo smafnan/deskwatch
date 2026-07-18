@@ -6,6 +6,8 @@ import pytest
 
 from deskwatch.posture import (
     Keypoint as K,
+)
+from deskwatch.posture import (
     Posture,
     classify_posture,
     shoulder_width,

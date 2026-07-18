@@ -12,15 +12,15 @@ history, which is what makes "I decided gaming is fine now" a one-click change.
 from __future__ import annotations
 
 import time as _time
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
-from .activities import ACTIVITY_LABELS, Activity
+from .activities import Activity
 from .config import NO_DATA_GAP_S
 
 NO_DATA = "no_data"
-ACTIVITY_LABELS_WITH_GAP = {**ACTIVITY_LABELS, NO_DATA: "Tracker off"}
 
 
 def local_day_bounds(day: date, tz: tzinfo | None = None) -> tuple[float, float]:
@@ -38,14 +38,6 @@ def local_day_bounds(day: date, tz: tzinfo | None = None) -> tuple[float, float]
     start = datetime.combine(day, time.min, tzinfo=tz).timestamp()
     end = datetime.combine(nxt, time.min, tzinfo=tz).timestamp()
     return start, end
-
-
-def local_date_of(ts: float, tz: tzinfo | None = None) -> date:
-    return (
-        datetime.fromtimestamp(ts, tz).date()
-        if tz
-        else datetime.fromtimestamp(ts).date()
-    )
 
 
 def clip_segments(

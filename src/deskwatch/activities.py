@@ -11,9 +11,9 @@ lands in its own bucket -- the system never fills a gap with a guess.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Sequence
 
 from .posture import Keypoint, Posture, shoulder_width, wrists
 
@@ -237,8 +237,9 @@ def classify_activity(
 
     `zones` are the kinds of the zones the person's bbox centre falls inside
     (a point can be in more than one). `motion` is 0-1 frame-difference energy
-    over the person's box. `still_seconds` is how long they have been under
-    MOTION_STILL.
+    measured inside this person's box (see Observer.observe; whole-frame is the
+    fallback on the first tick). `still_seconds` is how long they have been
+    under MOTION_STILL.
     """
     if person is None:
         return Verdict(Activity.AWAY, 0.95, "nobody visible in frame")

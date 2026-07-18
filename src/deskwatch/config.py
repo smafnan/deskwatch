@@ -17,9 +17,6 @@ MIN_SEGMENT_S = 30
 COVERED_CONFIRM_TICKS = 2
 DARK_CONFIRM_TICKS = 2
 COVERED_CLEAR_TICKS = 3
-SESSION_GAP_S = 5 * 60
-TOAST_MIN_SESSION_S = 10 * 60
-INTENT_EXPIRY_S = 10 * 60
 HEARTBEAT_S = 60
 NO_DATA_GAP_S = 150
 WEB_HOST = "127.0.0.1"
@@ -77,7 +74,7 @@ class Config:
         ]
 
     @classmethod
-    def load(cls, data_dir: Path) -> "Config":
+    def load(cls, data_dir: Path) -> Config:
         path = paths.config_path(data_dir)
         if not path.exists():
             return cls()

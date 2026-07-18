@@ -10,6 +10,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import sys
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -25,13 +26,43 @@ class AlreadyRunning(RuntimeError):
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        return _pid_alive_windows(pid)
     try:
-        os.kill(pid, 0)  # signal 0 only checks for existence
+        os.kill(pid, 0)  # POSIX: signal 0 only checks for existence
     except ProcessLookupError:
         return False
     except PermissionError:
         return True  # exists, owned by someone else
     return True
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    """Liveness probe that never signals.
+
+    os.kill(pid, 0) is NOT safe here: on Windows any sig other than the two
+    CTRL events is passed to TerminateProcess, so "checking" a pid would kill
+    the running tracker. Ask the kernel instead.
+    """
+    import ctypes
+    import ctypes.wintypes
+
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.windll.kernel32
+
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        # Access denied means it exists but is not ours; anything else, gone.
+        ERROR_ACCESS_DENIED = 5
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+    try:
+        code = ctypes.wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 class InstanceLock:
@@ -41,19 +72,30 @@ class InstanceLock:
         self._held = False
 
     def acquire(self) -> None:
-        if self.path.exists():
+        # O_EXCL makes creation atomic: two processes racing to start can never
+        # both believe they hold the lock. One attempt to clear a stale file,
+        # then one retry; if the file reappears, someone else won the race.
+        pid = 0
+        for attempt in (1, 2):
             try:
-                pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
-            except (ValueError, OSError):
-                pid = 0
-            if pid and pid != os.getpid() and _pid_alive(pid):
-                raise AlreadyRunning(self.name, pid)
-            log.info("removing stale %s lock (pid %s)", self.name, pid or "?")
-            self.path.unlink(missing_ok=True)
-
-        self.path.write_text(str(os.getpid()), encoding="utf-8")
-        self._held = True
-        atexit.register(self.release)
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            except FileExistsError:
+                try:
+                    pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
+                except (ValueError, OSError):
+                    pid = 0
+                if pid and pid != os.getpid() and _pid_alive(pid):
+                    raise AlreadyRunning(self.name, pid) from None
+                if attempt == 2:
+                    raise AlreadyRunning(self.name, pid) from None
+                log.info("removing stale %s lock (pid %s)", self.name, pid or "?")
+                self.path.unlink(missing_ok=True)
+                continue
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            self._held = True
+            atexit.register(self.release)
+            return
 
     def release(self) -> None:
         if not self._held:
@@ -67,7 +109,7 @@ class InstanceLock:
         except (ValueError, OSError):
             pass
 
-    def __enter__(self) -> "InstanceLock":
+    def __enter__(self) -> InstanceLock:
         self.acquire()
         return self
 

@@ -1,14 +1,19 @@
-"""The dashboard. Binds to 127.0.0.1 only; serves no asset it does not ship."""
+"""The dashboard. Binds to 127.0.0.1 only; serves no asset it does not ship.
+
+Localhost is not a security boundary against the user's own browser: see
+guard.install_localhost_guard, which refuses cross-origin POSTs and foreign
+Host headers on every route here.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
-import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, Form, Request
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -18,12 +23,14 @@ from ..activities import ACTIVITY_LABELS
 from ..config import Config
 from ..rollups import format_clock, format_duration, local_day_bounds
 from . import view
+from .guard import install_localhost_guard
 
 HERE = Path(__file__).parent
 
 
 def create_app(data_dir: Path, config: Config) -> FastAPI:
     app = FastAPI(title="DeskWatch")
+    install_localhost_guard(app, config.web_host, config.web_port)
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.filters["duration"] = format_duration
@@ -31,15 +38,27 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
 
     db_file = paths.db_path(data_dir)
 
+    # The web process may start before the tracker has ever run (or on a fresh
+    # data dir). Without this, every page would 500 with "no such table".
+    boot = db.connect(db_file)
+    try:
+        db.init_db(boot)
+    finally:
+        boot.close()
+
     def conn():
         return db.connect(db_file)
 
-    def parse_day(value: str | None) -> date:
+    def parse_day(value: str | None, *, strict: bool = False) -> date:
+        """Parse YYYY-MM-DD. Empty means today; garbage is a 404 when the value
+        came from the URL path (strict), today when it is an optional query."""
         if not value:
             return date.today()
         try:
             return datetime.strptime(value, "%Y-%m-%d").date()
         except ValueError:
+            if strict:
+                raise HTTPException(status_code=404, detail=f"not a date: {value}") from None
             return date.today()
 
     def render(name: str, request: Request, **ctx) -> HTMLResponse:
@@ -54,7 +73,7 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
 
     @app.get("/day/{day_str}", response_class=HTMLResponse)
     def day(request: Request, day_str: str):
-        d = parse_day(day_str)
+        d = parse_day(day_str, strict=True)
         c = conn()
         try:
             ctx = view.day_view(c, d)
@@ -115,7 +134,7 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
 
     @app.get("/partials/day/{day_str}", response_class=HTMLResponse)
     def partial_day(request: Request, day_str: str):
-        d = parse_day(day_str)
+        d = parse_day(day_str, strict=True)
         c = conn()
         try:
             ctx = view.day_view(c, d)
@@ -147,15 +166,20 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
     # -- commands to the tracker -------------------------------------------
 
     @app.post("/command/{name}", response_class=HTMLResponse)
-    def command(request: Request, name: str):
+    async def command(request: Request, name: str):
         if name not in ("pause", "resume", "toggle_pause"):
             return HTMLResponse("unknown command", status_code=400)
         c = conn()
         try:
             db.push_command(c, name)
-            # The tracker picks this up on its next tick; give it one, then show
-            # what actually happened rather than what we hope happened.
-            time.sleep(1.2)
+        finally:
+            c.close()
+        # The tracker picks this up on its next tick; give it one, then show
+        # what actually happened rather than what we hope happened. Async sleep,
+        # so no worker thread sits blocked while we wait.
+        await asyncio.sleep(1.2)
+        c = conn()
+        try:
             return render(
                 "_live.html", request, live=view.live_status(c, config.is_calibrated)
             )
@@ -166,6 +190,8 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
 
     @app.post("/mapping")
     def set_mapping(activity: str = Form(...), mapping: str = Form(...)):
+        if mapping not in db.MAPPINGS or activity not in view.CORRECTABLE:
+            return RedirectResponse("/settings?message=Not+saved", status_code=303)
         c = conn()
         try:
             db.set_mapping(c, activity, mapping)

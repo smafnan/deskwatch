@@ -8,8 +8,7 @@ refuses, we log a warning and carry on: the dashboard's pause button and
 from __future__ import annotations
 
 import logging
-import threading
-from typing import Callable
+from collections.abc import Callable
 
 log = logging.getLogger(__name__)
 

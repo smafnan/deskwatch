@@ -107,7 +107,7 @@ class Perception:
                     )
                     keypoints = [
                         Keypoint(x=px / w, y=py / h, score=float(c))
-                        for (px, py), c in zip(xy, conf)
+                        for (px, py), c in zip(xy, conf, strict=False)
                     ]
                 person = Person(
                     x1=x1 / w,

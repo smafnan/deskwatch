@@ -8,6 +8,12 @@
 #
 set -euo pipefail
 
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "This installer is for macOS (launchd)." >&2
+  echo "On Linux use scripts/install_agent_linux.sh; on Windows scripts/install_agent.ps1." >&2
+  exit 1
+fi
+
 LABEL="com.deskwatch.agent"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -36,10 +42,13 @@ cat > "$PLIST" <<PLIST_EOF
   <key>Label</key>
   <string>${LABEL}</string>
 
+  <!-- no-sync: never resolve or install packages at login. DeskWatch promises
+       zero network at runtime, and that promise includes its launcher. -->
   <key>ProgramArguments</key>
   <array>
     <string>${UV}</string>
     <string>run</string>
+    <string>--no-sync</string>
     <string>--directory</string>
     <string>${REPO}</string>
     <string>deskwatch</string>

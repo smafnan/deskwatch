@@ -7,8 +7,8 @@ touch pixels, and they read them -- nothing here writes an image, ever.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 from .activities import (
     Activity,
@@ -20,7 +20,7 @@ from .activities import (
 )
 from .config import COVERED_CONFIRM_TICKS, DARK_CONFIRM_TICKS, Config, Zone
 from .fsm import Control, Observation
-from .posture import PostureResult, classify_posture
+from .posture import PostureResult
 
 #: Covered/dark are measured on this downscaled grayscale copy.
 STATS_SIZE = (160, 120)
@@ -71,11 +71,17 @@ def frame_stats(frame) -> tuple[float, float]:
     return float(np.mean(small)), float(np.std(small))
 
 
-def motion_energy(frame, previous) -> tuple[float, "object"]:
+#: A pixel that changed by more than this (0-255) counts as motion.
+MOTION_DIFF_THRESHOLD = 18
+
+
+def motion_energy(frame, previous) -> tuple[float, object, object]:
     """Fraction of the frame that changed since the last tick, 0-1.
 
     Computed on the same small grayscale copy, so it costs almost nothing.
-    Returns the energy and the small frame, to be passed back in next tick.
+    Returns (whole-frame energy, the small frame to pass back next tick, and
+    the raw difference image so motion can also be measured inside a person's
+    box). The diff is None on the first tick.
     """
     import cv2
     import numpy as np
@@ -84,10 +90,40 @@ def motion_energy(frame, previous) -> tuple[float, "object"]:
     if small.ndim == 3:
         small = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     if previous is None:
-        return 0.0, small
+        return 0.0, small, None
     diff = cv2.absdiff(small, previous)
-    changed = float(np.count_nonzero(diff > 18)) / diff.size
-    return changed, small
+    changed = float(np.count_nonzero(diff > MOTION_DIFF_THRESHOLD)) / diff.size
+    return changed, small, diff
+
+
+def person_box_motion(diff, person: Person) -> float | None:
+    """Motion energy inside one person's bounding box, 0-1.
+
+    Whole-frame motion is the wrong signal for stillness: a TV flickering, a
+    curtain, or a second person moving elsewhere in the room would keep
+    "still_seconds" at zero forever and sleep would never be detected. Only the
+    pixels of the person we are actually tracking get a vote.
+
+    Returns None when the box is degenerate, so the caller can fall back to the
+    whole-frame number rather than treat "no box" as "no motion".
+    """
+    import numpy as np
+
+    if person.x2 <= person.x1 or person.y2 <= person.y1:
+        return None
+
+    h, w = diff.shape[:2]
+    # A small margin, because a sleeper's blanket moves just outside the box.
+    pad_x = 0.02
+    pad_y = 0.02
+    x1 = max(0, int((person.x1 - pad_x) * w))
+    x2 = min(w, int((person.x2 + pad_x) * w))
+    y1 = max(0, int((person.y1 - pad_y) * h))
+    y2 = min(h, int((person.y2 + pad_y) * h))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    box = diff[y1:y2, x1:x2]
+    return float(np.count_nonzero(box > MOTION_DIFF_THRESHOLD)) / box.size
 
 
 class Observer:
@@ -117,7 +153,12 @@ class Observer:
         objects: Sequence[DetectedObject],
         motion: float,
         dt: float = 1.0,
+        diff=None,
     ) -> Reading:
+        """`motion` is whole-frame change energy; `diff` is the small difference
+        image it was measured on (optional). When a person is visible and the
+        diff is available, motion is re-measured inside that person's box, so a
+        TV or a second person elsewhere in the room cannot mask stillness."""
         cfg = self.config
 
         covered_now = mean < cfg.covered_mean_max and std < cfg.covered_std_max
@@ -145,15 +186,8 @@ class Observer:
                 motion,
             )
 
-        # Track stillness for the sleep rule.
-        from .activities import MOTION_STILL
-
-        if motion < MOTION_STILL:
-            self._still_seconds += dt
-        else:
-            self._still_seconds = 0.0
-
         if not people:
+            self._track_stillness(motion, dt)
             return Reading(
                 Activity.AWAY, 0.95, "nobody visible in frame", "-", (), (), 0, motion
             )
@@ -163,6 +197,12 @@ class Observer:
         best = max(range(len(people)), key=lambda i: postures[i].confidence)
         person = people[best]
         posture = postures[best]
+
+        # Stillness (the sleep rule) is judged on THIS person's pixels, falling
+        # back to the whole frame only when no diff is available yet.
+        person_motion = person_box_motion(diff, person) if diff is not None else None
+        effective_motion = person_motion if person_motion is not None else motion
+        self._track_stillness(effective_motion, dt)
 
         cx, cy = person.center
         zones = zones_containing(cx, cy, self.zones)
@@ -175,7 +215,7 @@ class Observer:
                 posture_confidence=posture.confidence,
                 zones=kinds,
                 objects=objects,
-                motion=motion,
+                motion=effective_motion,
                 still_seconds=self._still_seconds,
             )
         )
@@ -188,5 +228,13 @@ class Observer:
             zones=tuple(z.name for z in zones),
             objects=tuple(sorted({o.name for o in objects})),
             people=len(people),
-            motion=motion,
+            motion=effective_motion,
         )
+
+    def _track_stillness(self, motion: float, dt: float) -> None:
+        from .activities import MOTION_STILL
+
+        if motion < MOTION_STILL:
+            self._still_seconds += dt
+        else:
+            self._still_seconds = 0.0

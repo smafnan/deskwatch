@@ -29,7 +29,10 @@ def _default_data_dir() -> Path:
         # Application Support is the macOS convention and, unlike Desktop or
         # Documents, is never picked up by iCloud Drive's desktop sync.
         return Path.home() / "Library" / "Application Support" / "DeskWatch"
-    return Path.home() / ".local" / "share" / "DeskWatch"
+    # Linux and everything else: XDG base directory spec.
+    xdg = os.environ.get("XDG_DATA_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "share"
+    return base / "DeskWatch"
 
 
 def _looks_synced(path: Path) -> str | None:
@@ -41,6 +44,11 @@ def _looks_synced(path: Path) -> str | None:
         ("google drive", "Google Drive"),
         ("googledrive", "Google Drive"),
         ("icloud drive", "iCloud Drive"),
+        # iCloud Drive's real on-disk home on macOS is
+        # ~/Library/Mobile Documents/com~apple~CloudDocs -- the friendly name
+        # "iCloud Drive" never appears in the actual path.
+        ("mobile documents", "iCloud Drive"),
+        ("com~apple~clouddocs", "iCloud Drive"),
     ):
         if any(marker in part for part in parts):
             return label

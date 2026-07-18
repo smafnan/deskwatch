@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import pytest
 
-from deskwatch.config import MIN_SEGMENT_S
 from deskwatch.activities import Activity as State
+from deskwatch.config import MIN_SEGMENT_S
 from deskwatch.fsm import Control, FsmState, PauseReason, Segment, flush, step
 
 
-class O:
+class Obs:
     """The observation vocabulary, under the names the tests already use."""
 
     PERSON_AT_DESK = State.AT_DESK
@@ -32,7 +32,7 @@ class O:
 T0 = 1_700_000_000.0  # arbitrary fixed epoch; the FSM never reads a clock
 
 
-def run(stream: list[O], start: float = T0) -> tuple[FsmState, list[Segment], float]:
+def run(stream: list[Obs], start: float = T0) -> tuple[FsmState, list[Segment], float]:
     """Feed a stream at 1 Hz. Returns (state, emitted segments, last tick time)."""
     st = FsmState()
     out: list[Segment] = []
@@ -44,7 +44,7 @@ def run(stream: list[O], start: float = T0) -> tuple[FsmState, list[Segment], fl
     return st, out, now
 
 
-def run_and_flush(stream: list[O], start: float = T0) -> list[Segment]:
+def run_and_flush(stream: list[Obs], start: float = T0) -> list[Segment]:
     st, out, now = run(stream, start)
     _, tail = flush(st, now)
     return out + tail
@@ -54,7 +54,7 @@ def assert_contiguous(segments: list[Segment]) -> None:
     """No gaps, no overlaps, no zero/negative durations."""
     for seg in segments:
         assert seg.end_utc > seg.start_utc, f"non-positive duration: {seg}"
-    for a, b in zip(segments, segments[1:]):
+    for a, b in zip(segments, segments[1:], strict=False):
         assert a.end_utc == b.start_utc, f"boundary break between {a} and {b}"
 
 
@@ -64,7 +64,7 @@ def assert_contiguous(segments: list[Segment]) -> None:
 
 
 def test_first_observation_commits_immediately():
-    st, _, _ = run([O.PERSON_AT_DESK])
+    st, _, _ = run([Obs.PERSON_AT_DESK])
     assert st.state is State.AT_DESK
     assert st.state_since == T0
 
@@ -75,22 +75,22 @@ def test_transition_needs_seven_of_ten_ticks():
     st = FsmState()
     now = T0
     for i in range(20):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
     assert st.state is State.AT_DESK
 
     for i in range(6):
         now = T0 + 20 + i
-        st, _ = step(st, O.PERSON_IN_ROOM, now)
+        st, _ = step(st, Obs.PERSON_IN_ROOM, now)
         assert st.state is State.AT_DESK, f"flipped too early after {i + 1} ticks"
 
-    st, _ = step(st, O.PERSON_IN_ROOM, T0 + 26)  # 7th in-room tick
+    st, _ = step(st, Obs.PERSON_IN_ROOM, T0 + 26)  # 7th in-room tick
     assert st.state is State.MOVING_ABOUT
 
 
 def test_transition_is_backdated_to_first_tick_of_winning_run():
     # Desk until t=99, in-room from t=100. The commit happens at t=106 but the
     # boundary must land at t=100, when the person actually moved.
-    stream = [O.PERSON_AT_DESK] * 100 + [O.PERSON_IN_ROOM] * 60
+    stream = [Obs.PERSON_AT_DESK] * 100 + [Obs.PERSON_IN_ROOM] * 60
     segments = run_and_flush(stream)
     assert segments[0].state is State.AT_DESK
     assert segments[0].start_utc == T0
@@ -101,9 +101,9 @@ def test_transition_is_backdated_to_first_tick_of_winning_run():
 
 
 def test_single_tick_flicker_is_suppressed():
-    stream: list[O] = []
+    stream: list[Obs] = []
     for _ in range(12):
-        stream += [O.PERSON_AT_DESK] * 9 + [O.PERSON_IN_ROOM]  # 10% noise
+        stream += [Obs.PERSON_AT_DESK] * 9 + [Obs.PERSON_IN_ROOM]  # 10% noise
     st, emitted, _ = run(stream)
     assert st.state is State.AT_DESK
     assert emitted == [], "a lone stray tick every 10 s must not create segments"
@@ -111,7 +111,7 @@ def test_single_tick_flicker_is_suppressed():
 
 def test_alternating_noise_never_commits():
     # 50/50 flapping: no candidate ever reaches 70%.
-    stream = [O.PERSON_AT_DESK, O.PERSON_IN_ROOM] * 40
+    stream = [Obs.PERSON_AT_DESK, Obs.PERSON_IN_ROOM] * 40
     st, emitted, _ = run(stream)
     assert st.state is State.AT_DESK  # the very first tick, never overturned
     assert emitted == []
@@ -125,7 +125,7 @@ def test_alternating_noise_never_commits():
 def test_short_segment_is_absorbed_into_its_neighbours():
     # Desk, a 20 s trip out of the zone, desk again -> ONE desk segment.
     stream = (
-        [O.PERSON_AT_DESK] * 600 + [O.PERSON_IN_ROOM] * 20 + [O.PERSON_AT_DESK] * 600
+        [Obs.PERSON_AT_DESK] * 600 + [Obs.PERSON_IN_ROOM] * 20 + [Obs.PERSON_AT_DESK] * 600
     )
     segments = run_and_flush(stream)
     assert [s.state for s in segments] == [State.AT_DESK]
@@ -136,7 +136,7 @@ def test_short_segment_is_absorbed_into_its_neighbours():
 def test_segment_at_the_minimum_survives():
     # A 30 s in-room segment is exactly at the threshold and must be kept.
     stream = (
-        [O.PERSON_AT_DESK] * 600 + [O.PERSON_IN_ROOM] * 30 + [O.PERSON_AT_DESK] * 600
+        [Obs.PERSON_AT_DESK] * 600 + [Obs.PERSON_IN_ROOM] * 30 + [Obs.PERSON_AT_DESK] * 600
     )
     segments = run_and_flush(stream)
     assert [s.state for s in segments] == [State.AT_DESK, State.MOVING_ABOUT, State.AT_DESK]
@@ -148,7 +148,7 @@ def test_short_paused_segment_is_exempt_and_kept():
     # Covering the lens for 8 s is well under 30 s but must still be recorded:
     # it is a deliberate pause, not detector noise.
     stream = (
-        [O.PERSON_AT_DESK] * 600 + [O.COVERED] * 8 + [O.PERSON_AT_DESK] * 600
+        [Obs.PERSON_AT_DESK] * 600 + [Obs.COVERED] * 8 + [Obs.PERSON_AT_DESK] * 600
     )
     segments = run_and_flush(stream)
     states = [(s.state, s.paused_reason) for s in segments]
@@ -162,7 +162,7 @@ def test_short_paused_segment_is_exempt_and_kept():
 
 
 def test_short_unobserved_segment_is_exempt_and_kept():
-    stream = [O.PERSON_AT_DESK] * 600 + [O.DARK] * 15 + [O.PERSON_AT_DESK] * 600
+    stream = [Obs.PERSON_AT_DESK] * 600 + [Obs.DARK] * 15 + [Obs.PERSON_AT_DESK] * 600
     segments = run_and_flush(stream)
     assert [s.state for s in segments] == [
         State.AT_DESK,
@@ -178,11 +178,11 @@ def test_pending_segment_is_emitted_once_successor_reaches_thirty_seconds():
     # the segment that follows it has lasted 30 s.
     st = FsmState()
     for i in range(600):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
 
     emitted_total: list[Segment] = []
     for i in range(600, 700):
-        st, emitted = step(st, O.PERSON_IN_ROOM, T0 + i)
+        st, emitted = step(st, Obs.PERSON_IN_ROOM, T0 + i)
         emitted_total += emitted
 
     assert len(emitted_total) == 1
@@ -199,19 +199,19 @@ def test_pending_segment_is_emitted_once_successor_reaches_thirty_seconds():
 def test_away_requires_sixty_seconds_of_no_person():
     st = FsmState()
     for i in range(120):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
 
     # Anything short of a full minute of nobody in frame is not yet AWAY.
     for i in range(60):  # t+120 .. t+179, i.e. up to 59 s elapsed
-        st, _ = step(st, O.NO_PERSON, T0 + 120 + i)
+        st, _ = step(st, Obs.NO_PERSON, T0 + 120 + i)
         assert st.state is State.AT_DESK, f"went AWAY after only {i}s"
 
-    st, _ = step(st, O.NO_PERSON, T0 + 180)  # 60 s elapsed
+    st, _ = step(st, Obs.NO_PERSON, T0 + 180)  # 60 s elapsed
     assert st.state is State.AWAY
 
 
 def test_away_is_backdated_to_the_moment_the_person_vanished():
-    stream = [O.PERSON_AT_DESK] * 300 + [O.NO_PERSON] * 300
+    stream = [Obs.PERSON_AT_DESK] * 300 + [Obs.NO_PERSON] * 300
     segments = run_and_flush(stream)
     assert [s.state for s in segments] == [State.AT_DESK, State.AWAY]
     assert segments[0].end_utc == T0 + 300  # not T0 + 360
@@ -222,17 +222,17 @@ def test_away_is_backdated_to_the_moment_the_person_vanished():
 def test_away_countdown_restarts_if_person_reappears():
     # Gone 40 s, a glimpse, gone again: AWAY must not fire on the old run.
     stream = (
-        [O.PERSON_AT_DESK] * 120
-        + [O.NO_PERSON] * 40
-        + [O.PERSON_IN_ROOM] * 1
-        + [O.NO_PERSON] * 30
+        [Obs.PERSON_AT_DESK] * 120
+        + [Obs.NO_PERSON] * 40
+        + [Obs.PERSON_IN_ROOM] * 1
+        + [Obs.NO_PERSON] * 30
     )
     st, _, _ = run(stream)
     assert st.state is State.AT_DESK  # 30 s < 60 s of the *new* run
 
 
 def test_dark_is_unobserved_not_away():
-    stream = [O.PERSON_AT_DESK] * 120 + [O.DARK] * 300
+    stream = [Obs.PERSON_AT_DESK] * 120 + [Obs.DARK] * 300
     segments = run_and_flush(stream)
     assert [s.state for s in segments] == [State.AT_DESK, State.UNOBSERVED]
     assert all(s.state is not State.AWAY for s in segments)
@@ -247,8 +247,8 @@ def test_dark_is_unobserved_not_away():
 def test_manual_pause_commits_on_the_very_first_tick():
     st = FsmState()
     for i in range(120):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
-    st, _ = step(st, O.MANUAL_PAUSE, T0 + 120)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
+    st, _ = step(st, Obs.MANUAL_PAUSE, T0 + 120)
     assert st.state is State.PAUSED
     assert st.paused_reason is PauseReason.MANUAL
     assert st.state_since == T0 + 120  # not backdated: the pause happened now
@@ -256,7 +256,7 @@ def test_manual_pause_commits_on_the_very_first_tick():
 
 def test_manual_pause_resumes_on_the_first_real_observation():
     stream = (
-        [O.PERSON_AT_DESK] * 120 + [O.MANUAL_PAUSE] * 600 + [O.PERSON_AT_DESK] * 120
+        [Obs.PERSON_AT_DESK] * 120 + [Obs.MANUAL_PAUSE] * 600 + [Obs.PERSON_AT_DESK] * 120
     )
     segments = run_and_flush(stream)
     states = [(s.state, s.paused_reason) for s in segments]
@@ -273,16 +273,16 @@ def test_manual_pause_resumes_on_the_first_real_observation():
 def test_covered_pause_auto_resumes_after_three_clean_ticks():
     st = FsmState()
     for i in range(120):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
     for i in range(30):
-        st, _ = step(st, O.COVERED, T0 + 120 + i)
+        st, _ = step(st, Obs.COVERED, T0 + 120 + i)
     assert st.is_covered_paused
 
-    st, _ = step(st, O.PERSON_AT_DESK, T0 + 150)
+    st, _ = step(st, Obs.PERSON_AT_DESK, T0 + 150)
     assert st.is_covered_paused, "one clean tick is not enough"
-    st, _ = step(st, O.PERSON_AT_DESK, T0 + 151)
+    st, _ = step(st, Obs.PERSON_AT_DESK, T0 + 151)
     assert st.is_covered_paused, "two clean ticks are not enough"
-    st, _ = step(st, O.PERSON_AT_DESK, T0 + 152)
+    st, _ = step(st, Obs.PERSON_AT_DESK, T0 + 152)
     assert st.state is State.AT_DESK  # third clean tick resumes
     assert st.state_since == T0 + 150  # backdated to the first clean tick
 
@@ -290,7 +290,7 @@ def test_covered_pause_auto_resumes_after_three_clean_ticks():
 def test_covered_pause_is_never_logged_as_away():
     # The lens is covered for 10 minutes. No person is visible the whole time,
     # but this must read as PAUSED, never AWAY.
-    stream = [O.PERSON_AT_DESK] * 120 + [O.COVERED] * 600 + [O.PERSON_AT_DESK] * 120
+    stream = [Obs.PERSON_AT_DESK] * 120 + [Obs.COVERED] * 600 + [Obs.PERSON_AT_DESK] * 120
     segments = run_and_flush(stream)
     assert all(s.state is not State.AWAY for s in segments)
     assert segments[1].state is State.PAUSED
@@ -302,21 +302,21 @@ def test_covered_flicker_does_not_bounce_out_of_pause():
     # A brief uncovering (2 ticks) should not resume: it needs 3 in a row.
     st = FsmState()
     for i in range(60):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
     for i in range(20):
-        st, _ = step(st, O.COVERED, T0 + 60 + i)
-    st, _ = step(st, O.PERSON_AT_DESK, T0 + 80)
-    st, _ = step(st, O.PERSON_AT_DESK, T0 + 81)
-    st, _ = step(st, O.COVERED, T0 + 82)
+        st, _ = step(st, Obs.COVERED, T0 + 60 + i)
+    st, _ = step(st, Obs.PERSON_AT_DESK, T0 + 80)
+    st, _ = step(st, Obs.PERSON_AT_DESK, T0 + 81)
+    st, _ = step(st, Obs.COVERED, T0 + 82)
     assert st.is_covered_paused
 
 
 def test_manual_pause_wins_over_covered():
     st = FsmState()
     for i in range(30):
-        st, _ = step(st, O.COVERED, T0 + i)
+        st, _ = step(st, Obs.COVERED, T0 + i)
     assert st.paused_reason is PauseReason.COVERED
-    st, _ = step(st, O.MANUAL_PAUSE, T0 + 30)
+    st, _ = step(st, Obs.MANUAL_PAUSE, T0 + 30)
     assert st.paused_reason is PauseReason.MANUAL
 
 
@@ -329,8 +329,8 @@ def test_long_tick_gap_closes_the_open_segment_at_the_last_heartbeat():
     # The machine slept for an hour. The desk segment must not swallow it.
     st = FsmState()
     for i in range(120):
-        st, _ = step(st, O.PERSON_AT_DESK, T0 + i)
-    st, emitted = step(st, O.PERSON_AT_DESK, T0 + 119 + 3600)
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
+    st, emitted = step(st, Obs.PERSON_AT_DESK, T0 + 119 + 3600)
     assert len(emitted) == 1
     assert emitted[0].state is State.AT_DESK
     assert emitted[0].end_utc == T0 + 119, "segment must end at the last real tick"
@@ -341,7 +341,7 @@ def test_long_tick_gap_closes_the_open_segment_at_the_last_heartbeat():
 def test_flush_closes_pending_and_open_segments():
     # 7 in-room ticks are exactly enough to commit, so at shutdown there is a
     # pending desk segment AND an open in-room segment. Both must survive.
-    stream = [O.PERSON_AT_DESK] * 100 + [O.PERSON_IN_ROOM] * 7
+    stream = [Obs.PERSON_AT_DESK] * 100 + [Obs.PERSON_IN_ROOM] * 7
     st, emitted, now = run(stream)
     assert emitted == [], "in-room has not lasted 30 s, so nothing is final yet"
     _, tail = flush(st, now)
@@ -352,7 +352,7 @@ def test_flush_closes_pending_and_open_segments():
 def test_uncommitted_run_is_not_lost_on_flush():
     # A 5-tick in-room blip never wins the window, so the desk segment simply
     # runs through it: shutdown must still account for every second.
-    stream = [O.PERSON_AT_DESK] * 100 + [O.PERSON_IN_ROOM] * 5
+    stream = [Obs.PERSON_AT_DESK] * 100 + [Obs.PERSON_IN_ROOM] * 5
     st, emitted, now = run(stream)
     assert emitted == []
     _, tail = flush(st, now)
@@ -362,15 +362,15 @@ def test_uncommitted_run_is_not_lost_on_flush():
 
 def test_replay_is_deterministic():
     stream = (
-        [O.PERSON_AT_DESK] * 200
-        + [O.NO_PERSON] * 100
-        + [O.PERSON_IN_ROOM] * 40
-        + [O.PERSON_AT_DESK] * 300
-        + [O.COVERED] * 20
-        + [O.PERSON_AT_DESK] * 100
-        + [O.DARK] * 90
-        + [O.MANUAL_PAUSE] * 50
-        + [O.PERSON_AT_DESK] * 200
+        [Obs.PERSON_AT_DESK] * 200
+        + [Obs.NO_PERSON] * 100
+        + [Obs.PERSON_IN_ROOM] * 40
+        + [Obs.PERSON_AT_DESK] * 300
+        + [Obs.COVERED] * 20
+        + [Obs.PERSON_AT_DESK] * 100
+        + [Obs.DARK] * 90
+        + [Obs.MANUAL_PAUSE] * 50
+        + [Obs.PERSON_AT_DESK] * 200
     )
     first = run_and_flush(stream)
     second = run_and_flush(stream)
@@ -379,17 +379,17 @@ def test_replay_is_deterministic():
     assert len(first) > 5
 
 
-@pytest.mark.parametrize("obs", O.all())
-def test_every_observation_is_handled_from_every_state(obs: O):
+@pytest.mark.parametrize("obs", Obs.all())
+def test_every_observation_is_handled_from_every_state(obs: Obs):
     """No observation may crash the machine, whatever state it is in."""
-    setups: dict[str, list[O]] = {
+    setups: dict[str, list[Obs]] = {
         "cold": [],
-        "at_desk": [O.PERSON_AT_DESK] * 20,
-        "in_room": [O.PERSON_IN_ROOM] * 20,
-        "away": [O.NO_PERSON] * 80,
-        "paused_manual": [O.MANUAL_PAUSE] * 5,
-        "paused_covered": [O.COVERED] * 5,
-        "unobserved": [O.DARK] * 20,
+        "at_desk": [Obs.PERSON_AT_DESK] * 20,
+        "in_room": [Obs.PERSON_IN_ROOM] * 20,
+        "away": [Obs.NO_PERSON] * 80,
+        "paused_manual": [Obs.MANUAL_PAUSE] * 5,
+        "paused_covered": [Obs.COVERED] * 5,
+        "unobserved": [Obs.DARK] * 20,
     }
     for name, prefix in setups.items():
         st, _, now = run(prefix)

@@ -11,9 +11,9 @@ this process's memory.
 from __future__ import annotations
 
 import base64
+import json
 import threading
 import time
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -23,6 +23,7 @@ from . import camera as cam
 from . import paths
 from .activities import ZONE_LABELS, ZoneKind
 from .config import Config
+from .web.guard import install_localhost_guard
 
 _CSS = """
 :root { color-scheme: dark; }
@@ -105,13 +106,16 @@ def run(data_dir_override: str | None = None) -> int:
         return 1
 
     app = FastAPI()
+    install_localhost_guard(app, config.web_host, config.web_port)
     state: dict = {"index": None, "done": False}
     shutdown = threading.Event()
 
-    kinds_json = ",".join(
-        f'{{"value":"{k.value}","label":"{ZONE_LABELS[k.value]}"}}' for k in ZoneKind
+    # json.dumps, never string interpolation: zone names are user text and must
+    # not be able to break out of the script context.
+    kinds_json = json.dumps(
+        [{"value": k.value, "label": ZONE_LABELS[k.value]} for k in ZoneKind]
     )
-    colors_json = ",".join(f'"{c}"' for c in ZONE_COLORS)
+    colors_json = json.dumps(ZONE_COLORS)
 
     @app.get("/", response_class=HTMLResponse)
     def pick_camera() -> str:
@@ -170,10 +174,10 @@ kneeling = praying. <b>Desk</b> + sitting = at desk. Without zones, only
 </div>
 
 <script>
-const KINDS = [{kinds_json}];
-const COLORS = [{colors_json}];
+const KINDS = {kinds_json};
+const COLORS = {colors_json};
 const W = {w}, H = {h};
-let zones = {existing!r}.length ? {existing} : [];
+let zones = {json.dumps(existing)};
 let pts = [];
 
 const img = new Image();
@@ -216,18 +220,33 @@ function draw() {{
 }}
 
 function renderList() {{
+  // DOM building with textContent, never innerHTML: zone names are user text.
   const tb = document.getElementById('zlist');
-  tb.innerHTML = '';
+  tb.replaceChildren();
   zones.forEach((z, i) => {{
     const tr = document.createElement('tr');
     const c = COLORS[i % COLORS.length];
-    tr.innerHTML = `<td><span class="pill" style="background:${{c}}"></span></td>` +
-      `<td>${{z.name}}</td><td class="muted">${{z.kind}}</td>` +
-      `<td><button data-i="${{i}}" class="del">Remove</button></td>`;
+
+    const tdPill = document.createElement('td');
+    const pill = document.createElement('span');
+    pill.className = 'pill';
+    pill.style.background = c;
+    tdPill.appendChild(pill);
+
+    const tdName = document.createElement('td');
+    tdName.textContent = z.name;
+    const tdKind = document.createElement('td');
+    tdKind.className = 'muted';
+    tdKind.textContent = z.kind;
+
+    const tdDel = document.createElement('td');
+    const del = document.createElement('button');
+    del.textContent = 'Remove';
+    del.onclick = () => {{ zones.splice(i, 1); draw(); }};
+    tdDel.appendChild(del);
+
+    tr.append(tdPill, tdName, tdKind, tdDel);
     tb.appendChild(tr);
-  }});
-  tb.querySelectorAll('.del').forEach(b => b.onclick = () => {{
-    zones.splice(+b.dataset.i, 1); draw();
   }});
 }}
 
@@ -264,6 +283,11 @@ document.getElementById('save').onclick = async () => {{
 
     @app.post("/save")
     def save(payload: ZonePayload) -> JSONResponse:
+        if state["index"] is None:
+            # /save before a camera was picked on /zones/{index}.
+            return JSONResponse(
+                {"ok": False, "error": "pick a camera first"}, status_code=400
+            )
         clean = [
             {
                 "name": str(z["name"])[:40],

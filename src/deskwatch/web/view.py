@@ -14,7 +14,6 @@ from ..activities import ACTIVITY_LABELS, HIGH_CONFIDENCE_ACTIVITIES, Activity
 from ..config import NO_DATA_GAP_S
 from ..rollups import (
     NO_DATA,
-    ACTIVITY_LABELS_WITH_GAP,
     format_clock,
     format_duration,
     local_day_bounds,

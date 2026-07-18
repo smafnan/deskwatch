@@ -8,15 +8,15 @@ from __future__ import annotations
 
 import logging
 import signal
+import threading
 import time
 from pathlib import Path
 
 from . import camera as cam
 from . import db
-from .activities import Activity
 from .config import HEARTBEAT_S, TICK_S, Config
 from .detector import Perception, resolve_weights
-from .fsm import Control, FsmState, PauseReason, Segment, flush, step
+from .fsm import Control, FsmState, Segment, flush, step
 from .hotkey import HotkeyListener
 from .observations import Observer, frame_stats, motion_energy
 from .rollups import format_clock, format_duration
@@ -62,6 +62,12 @@ class Tracker:
         self.paused = False
         self.running = True
 
+        #: Set by the hotkey thread, consumed by the tick loop. The hotkey
+        #: callback must never touch self.conn: sqlite3 connections are bound to
+        #: the thread that created them, and using one cross-thread raises
+        #: ProgrammingError. An Event is the whole hand-off.
+        self._hotkey_toggle = threading.Event()
+
         self._prev_small = None
         self._last_heartbeat = 0.0
         self._last_write = time.time()
@@ -75,6 +81,11 @@ class Tracker:
     def run(self) -> None:
         signal.signal(signal.SIGINT, self._signal)
         signal.signal(signal.SIGTERM, self._signal)
+        if hasattr(signal, "SIGBREAK"):
+            # Windows: the supervisor sends CTRL_BREAK_EVENT, which arrives
+            # here as SIGBREAK. Without this handler a Windows shutdown is a
+            # hard kill and the open segment is lost to crash recovery.
+            signal.signal(signal.SIGBREAK, self._signal)
 
         rec = db.recover_open_segment(self.conn)
         if rec.closed_segment:
@@ -83,6 +94,7 @@ class Tracker:
                 rec.closed_segment.state.value,
                 format_clock(rec.closed_segment.end_utc),
             )
+        db.prune(self.conn, time.time())
 
         self.perception.load()
         self.hotkey.start()
@@ -102,8 +114,9 @@ class Tracker:
         )
         if not zones:
             log.warning(
-                "no zones drawn: without them only away/sleeping/moving can be "
-                "detected. Run `uv run deskwatch calibrate`."
+                "no zones drawn: without them only away, moving about and "
+                "on-phone can be detected -- no sleeping, no desk, no cooking. "
+                "Run `uv run deskwatch calibrate`."
             )
 
         try:
@@ -210,9 +223,9 @@ class Tracker:
 
         people, postures, objects = self.perception.perceive(frame)
         mean, std = frame_stats(frame)
-        motion, self._prev_small = motion_energy(frame, self._prev_small)
+        motion, self._prev_small, diff = motion_energy(frame, self._prev_small)
         reading = self.observer.observe(
-            mean, std, people, postures, objects, motion, dt=TICK_S
+            mean, std, people, postures, objects, motion, dt=TICK_S, diff=diff
         )
 
         ms = (time.time() - started) * 1000.0
@@ -253,6 +266,10 @@ class Tracker:
     # -- commands ----------------------------------------------------------
 
     def _handle_commands(self, now: float) -> None:
+        if self._hotkey_toggle.is_set():
+            self._hotkey_toggle.clear()
+            log.info("command: toggle_pause (hotkey)")
+            self.set_paused(not self.paused)
         for row in db.take_commands(self.conn, now):
             command = row["command"]
             log.info("command: %s %s", command, row["argument"] or "")
@@ -266,8 +283,8 @@ class Tracker:
                 log.warning("unknown command: %s", command)
 
     def toggle_pause(self) -> None:
-        """Called from the hotkey thread."""
-        db.push_command(self.conn, "toggle_pause")
+        """Called from the hotkey thread. Thread-safe: touches no SQLite."""
+        self._hotkey_toggle.set()
 
     def set_paused(self, paused: bool) -> None:
         if paused == self.paused:

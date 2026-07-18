@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from deskwatch import db
@@ -80,8 +82,9 @@ def test_correcting_a_segment_overrides_the_camera_and_remembers_its_guess(conn)
     row = conn.execute("SELECT * FROM segments WHERE id = ?", (sid,)).fetchone()
     assert row["activity"] == Activity.PRAYING.value
     assert row["corrected"] == 1
-    assert row["confidence"] == 1.0, "you are certain, even if the camera was not"
-    # The original guess survives, so we can measure how wrong the camera is.
+    # The original guess AND its confidence survive: they are the record of how
+    # sure the camera was when it was wrong, which the CSV export exists to show.
+    assert row["confidence"] == 0.5
     assert row["auto_activity"] == Activity.WATCHING_TV.value
 
 
@@ -93,17 +96,6 @@ def test_correction_rate_tells_you_how_good_the_detector_is(conn):
 
     corrected, total = db.correction_rate(conn, T0 - 1)
     assert (corrected, total) == (1, 3)
-
-
-def test_merge_relabels_several_segments_at_once(conn):
-    ids = [
-        db.insert_segment(conn, Segment(T0 + i * 600, T0 + (i + 1) * 600, Activity.UNKNOWN))
-        for i in range(3)
-    ]
-    db.merge_segments(conn, ids, Activity.COOKING.value)
-    rows = db.segments_between(conn, T0 - 1, T0 + 5000)
-    assert all(r["activity"] == Activity.COOKING.value for r in rows)
-    assert all(r["corrected"] == 1 for r in rows)
 
 
 # --------------------------------------------------------------------------
@@ -221,7 +213,7 @@ def test_a_failed_write_leaves_the_database_usable(tmp_path):
     db.init_db(c)
     db.insert_segment(c, Segment(T0, T0 + 60, Activity.AT_DESK))
 
-    with pytest.raises(Exception):
+    with pytest.raises(sqlite3.IntegrityError):
         with db._tx(c):
             c.execute("INSERT INTO segments(start_utc) VALUES (?)", (T0,))  # NOT NULL
 
@@ -229,3 +221,133 @@ def test_a_failed_write_leaves_the_database_usable(tmp_path):
     c2 = db.connect(path)
     assert len(db.segments_between(c2, T0 - 1, T0 + 1000)) == 1
     c2.close()
+
+
+# --------------------------------------------------------------------------
+# Deletion -- a privacy promise, so overlap semantics matter
+# --------------------------------------------------------------------------
+
+
+def test_delete_range_removes_segments_fully_inside_it(conn):
+    db.insert_segment(conn, Segment(T0 + 100, T0 + 200, Activity.AT_DESK))
+    n = db.delete_range(conn, T0, T0 + 1000)
+    assert n == 1
+    assert db.segments_between(conn, T0 - 1, T0 + 10_000) == []
+
+
+def test_delete_range_clips_a_segment_straddling_the_start(conn):
+    # Sleep began the evening before the deleted day. The day's share must go;
+    # the previous day keeps its share.
+    db.insert_segment(conn, Segment(T0 - 3600, T0 + 3600, Activity.SLEEPING))
+    db.delete_range(conn, T0, T0 + 86_400)
+
+    rows = db.segments_between(conn, T0 - 10_000, T0 + 100_000)
+    assert len(rows) == 1
+    assert rows[0]["start_utc"] == T0 - 3600
+    assert rows[0]["end_utc"] == T0  # nothing of it remains inside the range
+
+
+def test_delete_range_clips_a_segment_straddling_the_end(conn):
+    db.insert_segment(conn, Segment(T0 + 86_000, T0 + 90_000, Activity.SLEEPING))
+    db.delete_range(conn, T0, T0 + 86_400)
+
+    rows = db.segments_between(conn, T0 - 1, T0 + 200_000)
+    assert len(rows) == 1
+    assert rows[0]["start_utc"] == T0 + 86_400
+    assert rows[0]["end_utc"] == T0 + 90_000
+
+
+def test_delete_range_splits_a_segment_spanning_the_whole_range(conn):
+    db.insert_segment(
+        conn, Segment(T0 - 1000, T0 + 2000, Activity.AT_DESK, confidence=0.7)
+    )
+    db.delete_range(conn, T0, T0 + 1000)
+
+    rows = db.segments_between(conn, T0 - 10_000, T0 + 10_000)
+    assert [(r["start_utc"], r["end_utc"]) for r in rows] == [
+        (T0 - 1000, T0),
+        (T0 + 1000, T0 + 2000),
+    ]
+    # The split-off tail keeps the segment's metadata.
+    assert all(r["confidence"] == 0.7 for r in rows)
+
+
+def test_delete_range_leaves_nothing_of_the_range_behind(conn):
+    for i in range(5):
+        db.insert_segment(
+            conn, Segment(T0 + i * 500 - 250, T0 + i * 500 + 250, Activity.AT_DESK)
+        )
+    db.delete_range(conn, T0, T0 + 2000)
+    for r in db.segments_between(conn, T0 - 10_000, T0 + 10_000):
+        overlap = min(r["end_utc"], T0 + 2000) - max(r["start_utc"], T0)
+        assert overlap <= 0, "segment still overlaps the deleted range"
+
+
+# --------------------------------------------------------------------------
+# Housekeeping
+# --------------------------------------------------------------------------
+
+
+def test_prune_drops_old_heartbeats_and_consumed_commands_only(conn):
+    now = T0 + 200 * 24 * 3600
+    db.write_heartbeat(conn, T0, 1.0, 0, 0.5)                    # ancient
+    db.write_heartbeat(conn, now - 60, 1.0, 0, 0.5)              # fresh
+    db.push_command(conn, "pause")
+    db.take_commands(conn, T0)                                    # consumed long ago
+    db.push_command(conn, "resume")                               # never consumed
+
+    db.prune(conn, now)
+
+    assert db.heartbeats_between(conn, 0, now + 1) == [now - 60]
+    remaining = [r["command"] for r in conn.execute("SELECT command FROM commands")]
+    assert remaining == ["resume"], "unconsumed commands must never be pruned"
+
+
+def test_prune_never_touches_segments(conn):
+    db.insert_segment(conn, Segment(T0, T0 + 60, Activity.AT_DESK))
+    db.prune(conn, T0 + 10 * 365 * 24 * 3600)
+    assert len(db.segments_between(conn, T0 - 1, T0 + 100)) == 1
+
+
+# --------------------------------------------------------------------------
+# Schema versioning
+# --------------------------------------------------------------------------
+
+
+def test_a_newer_schema_than_this_build_understands_is_refused(tmp_path):
+    c = db.connect(tmp_path / "future.db")
+    db.init_db(c)
+    with db._tx(c):
+        c.execute("UPDATE schema_version SET version = ?", (db.SCHEMA_VERSION + 1,))
+    with pytest.raises(RuntimeError, match="Update DeskWatch"):
+        db.init_db(c)
+    c.close()
+
+
+def test_an_older_schema_with_no_migration_is_a_hard_error_not_silent(tmp_path):
+    """Silently running new code against an old schema corrupts by stealth."""
+    c = db.connect(tmp_path / "old.db")
+    db.init_db(c)
+    with db._tx(c):
+        c.execute("UPDATE schema_version SET version = 1")
+    with pytest.raises(RuntimeError, match="no migration"):
+        db.init_db(c)
+    c.close()
+
+
+def test_a_registered_migration_runs_and_bumps_the_version(tmp_path):
+    c = db.connect(tmp_path / "mig.db")
+    db.init_db(c)
+    with db._tx(c):
+        c.execute("UPDATE schema_version SET version = 1")
+
+    ran = []
+    db.MIGRATIONS[1] = lambda conn: ran.append(True)
+    try:
+        db.init_db(c)
+    finally:
+        db.MIGRATIONS.pop(1, None)
+
+    assert ran == [True]
+    assert c.execute("SELECT version FROM schema_version").fetchone()[0] == db.SCHEMA_VERSION
+    c.close()

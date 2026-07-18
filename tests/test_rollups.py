@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from deskwatch.activities import Activity, DEFAULT_MAPPING
+from deskwatch.activities import DEFAULT_MAPPING, Activity
 from deskwatch.rollups import (
     NO_DATA,
     clip_segments,

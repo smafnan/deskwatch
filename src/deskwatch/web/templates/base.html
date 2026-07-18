@@ -8,15 +8,16 @@
   <script src="/static/htmx.min.js"></script>
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header>
     <span class="brand">DeskWatch</span>
-    <nav>
+    <nav aria-label="Primary">
       <a href="/day/{{ today }}" class="{{ 'on' if page == 'today' }}">Today</a>
       <a href="/history" class="{{ 'on' if page == 'history' }}">History</a>
       <a href="/settings" class="{{ 'on' if page == 'settings' }}">Settings</a>
     </nav>
   </header>
-  <main>
+  <main id="main">
     {% block content %}{% endblock %}
   </main>
 </body>

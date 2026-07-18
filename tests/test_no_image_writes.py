@@ -95,12 +95,14 @@ def test_a_traceback_never_leaks_image_data(tmp_path, monkeypatch):
     assert "boom while holding a frame" in text
     assert "Traceback" in text
 
-    # Nothing that looks like pixels, base64 or a numpy dump.
+    # Nothing that looks like pixels, base64 or a numpy dump. (The frame's
+    # *shape* is deliberately not forbidden: dimensions are metadata, not
+    # pixels, and a legitimate log line may well mention 640x480.)
     assert "data:image" not in text
     assert not re.search(r"[A-Za-z0-9+/]{200,}={0,2}", text), "base64-looking blob in log"
     assert "array([" not in text
     assert "uint8" not in text
-    assert str(frame.shape) not in text or True  # shape alone is metadata, not pixels
+    del frame
 
 
 def test_frame_stats_reads_the_frame_and_returns_only_numbers():

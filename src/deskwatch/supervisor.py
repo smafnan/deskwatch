@@ -33,7 +33,13 @@ class Child:
 
     def spawn(self, now: float) -> None:
         log.info("starting %s", self.name)
-        self.proc = subprocess.Popen(self.args)
+        # Windows: a new process group is what makes CTRL_BREAK_EVENT
+        # deliverable to this child alone, giving it a graceful-shutdown
+        # signal. POSIX needs nothing special -- SIGTERM already exists.
+        flags = (
+            subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        )
+        self.proc = subprocess.Popen(self.args, creationflags=flags)
         self.started_at = now
 
     def check(self, now: float) -> None:
@@ -59,7 +65,13 @@ class Child:
         if self.proc is None:
             return
         log.info("stopping %s", self.name)
-        self.proc.terminate()
+        if sys.platform == "win32":
+            # terminate() on Windows is TerminateProcess -- a hard kill that
+            # would drop the open segment. CTRL_BREAK reaches the child's
+            # SIGBREAK handler, so it can flush and close cleanly.
+            self.proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            self.proc.terminate()
         try:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:

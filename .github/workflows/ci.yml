@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      # The suite deliberately needs neither a camera nor the YOLO stack
+      # (perception is stubbed), so torch/ultralytics -- gigabytes of wheels --
+      # are not installed here. opencv-python-headless supplies cv2 without
+      # dragging GUI libraries onto the runner.
+      - name: Install test dependencies
+        run: |
+          uv venv
+          uv pip install -e . --no-deps
+          uv pip install pytest httpx ruff "numpy>=1.26" opencv-python-headless "fastapi>=0.115" jinja2 "python-multipart>=0.0.9" tzdata
+
+      - name: Lint
+        run: uv run --no-sync ruff check src tests
+
+      - name: Tests (includes the no-image-writes privacy suite)
+        run: uv run --no-sync pytest -q

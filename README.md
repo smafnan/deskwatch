@@ -45,7 +45,7 @@ Everything else, it genuinely can see. Here's the honest accuracy picture:
 | Activity | How it knows | How much to trust it |
 |---|---|---|
 | **Away** | nobody in frame | **Very high** |
-| **Sleeping** | lying in the bed zone, still for 5+ min | **Very high** |
+| **Sleeping** | lying in the bed zone, still for 5+ min | **Very high** — *with the lights on*. In a dark room a normal webcam sees nothing, so overnight sleep records as `Unobserved`, not `Sleeping` — honestly, but perhaps not what you expected |
 | **At desk** | sitting in the desk zone | **Very high** |
 | **Praying** | kneeling/standing on the prayer-mat zone | **High** |
 | **Cooking** | standing in the kitchen zone | **High** — really means "you're in the kitchen" |
@@ -72,14 +72,16 @@ time when it was paused, the room was dark, or the tracker was off.
 
 ## Install
 
-Needs **macOS**, **Python 3.12**, and [**uv**](https://docs.astral.sh/uv/).
+Needs **Python 3.12** and [**uv**](https://docs.astral.sh/uv/). Runs on
+**macOS**, **Linux**, and **Windows**; macOS is where it gets the most real-world use.
 
 ```bash
-brew install uv                  # if you don't have it
+brew install uv                  # macOS; see docs.astral.sh/uv for Linux/Windows
 git clone <this repo> && cd deskwatch
 
 uv sync                          # NETWORK — downloads packages (~1-2 GB, incl. torch). Once.
-uv run deskwatch setup           # NETWORK — downloads the two AI models (~12 MB).
+uv run deskwatch setup           # NETWORK — downloads the two AI models (~12 MB),
+                                 #   pinned to a fixed release and verified by SHA256.
                                  #   This is the LAST step that touches the internet.
 uv run deskwatch calibrate       # No network. Pick a camera, draw your zones.
 uv run deskwatch start           # No network. Runs the tracker + dashboard.
@@ -87,9 +89,13 @@ uv run deskwatch start           # No network. Runs the tracker + dashboard.
 
 Then open **http://127.0.0.1:8752**.
 
-**macOS will ask for camera permission** the first time. If no prompt appears, grant it
-yourself: **System Settings → Privacy & Security → Camera**, and enable it for your
-terminal.
+**Camera permission**, the first time:
+
+- **macOS**: a prompt appears; if not, grant it in **System Settings → Privacy &
+  Security → Camera** for your terminal.
+- **Windows**: **Settings → Privacy & security → Camera**, allow desktop apps.
+- **Linux**: make sure your user can read `/dev/video0` (usually the `video` group).
+  On Wayland the global hotkey may not work — the dashboard's Pause button always does.
 
 ---
 
@@ -165,9 +171,20 @@ history instantly**. Decide gaming is fine now? One click, and every past day up
 ### Start at login
 
 ```bash
-./scripts/install_agent.sh      # launchd agent, restarts on failure
-./scripts/uninstall_agent.sh    # remove it; your data is untouched
+# macOS (launchd agent, restarts on failure)
+./scripts/install_agent.sh
+./scripts/uninstall_agent.sh
+
+# Linux (systemd user service)
+./scripts/install_agent_linux.sh
+./scripts/uninstall_agent_linux.sh
+
+# Windows (Scheduled Task, run from PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts\install_agent.ps1
 ```
+
+All three launch with `uv run --no-sync`, so starting at login never touches the
+network.
 
 ---
 
@@ -183,7 +200,14 @@ history instantly**. Decide gaming is fine now? One click, and every past day up
   all**. The dashboard listens on `127.0.0.1` only. htmx is bundled in the repo, not loaded
   from a CDN. Ultralytics telemetry is switched off in code, and models load from an
   absolute local file path (loading by *name* is what makes Ultralytics phone home).
-- The **only** step that uses the network is `deskwatch setup`.
+- The **only** step that uses the network is `deskwatch setup` — and the model weights it
+  fetches are pinned to a fixed release and verified against SHA256 hashes committed in
+  this repo, because `.pt` files are pickles and loading a pickle executes code.
+- **The dashboard defends itself from your browser.** Binding to localhost does not stop a
+  hostile web page from firing cross-origin form POSTs at `127.0.0.1:8752` (or reading it
+  via DNS rebinding). Every request is checked: foreign `Host` headers are refused, and
+  mutating requests with a cross-origin `Origin`/`Referer` are rejected — so no page you
+  visit can pause your tracker, falsify a segment, or delete your history.
 
 The database is plain SQLite. That's fine for what it holds — no images, no content, just
 "you were at your desk from 09:00 to 11:30". If you want it encrypted later, swap
@@ -264,12 +288,16 @@ which take ~120 ms per second.
 uv run pytest
 ```
 
-**111 tests, none of which need a camera.** They cover the state machine (flicker,
-backdating, minimum segments, both pause kinds, deterministic replay), posture geometry
-(including the head-and-shoulders webcam case, which was found by running against a real
-camera and finding it broke), the activity rules (every one of them, including that a phone
-*on the desk* is not a phone *in your hand*), rollups (DST days, midnight, tracker-off
-gaps, recolour-on-remap), crash recovery, and the privacy guarantee.
+**150 tests, none of which need a camera or the YOLO models.** They cover the state
+machine (flicker, backdating, minimum segments, both pause kinds, deterministic replay),
+posture geometry (including the head-and-shoulders webcam case, which was found by running
+against a real camera and finding it broke), the activity rules (every one of them,
+including that a phone *on the desk* is not a phone *in your hand*), stillness measured on
+the sleeper's own pixels (so a flickering TV across the room cannot mask sleep), rollups
+(DST days, midnight, tracker-off gaps, recolour-on-remap), crash recovery, the hotkey
+firing from a foreign thread, the entire web dashboard over HTTP (every route, the
+cross-origin request guard, deletion clipping midnight-crossing segments), and the privacy
+guarantee. CI runs the suite on macOS, Linux, and Windows.
 
 ---
 

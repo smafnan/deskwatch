@@ -14,28 +14,23 @@
       <b>At desk defaults to neutral</b> because the camera genuinely cannot tell working
       from browsing &mdash; they look identical. Set it to productive only if you mean it.
     </p>
-    <table>
-      <thead><tr><th></th><th>Activity</th><th>Counts as</th><th></th></tr></thead>
-      <tbody>
-        {% for r in rows %}
-        <tr>
-          <form method="post" action="/mapping">
-            <td><span class="dot" style="background: {{ r.color }}"></span></td>
-            <td>{{ r.label }}</td>
-            <td>
-              <input type="hidden" name="activity" value="{{ r.activity }}">
-              <select name="mapping">
-                {% for m in ['productive','neutral','wasted','unknown'] %}
-                <option value="{{ m }}" {{ 'selected' if r.mapping == m }}>{{ m }}</option>
-                {% endfor %}
-              </select>
-            </td>
-            <td><button type="submit">Save</button></td>
-          </form>
-        </tr>
+    {# One form per row, NOT forms inside a <table>: the HTML parser hoists a
+       form out of table rows, silently re-associating every row's inputs with
+       the first form -- saving row 3 could submit row 1's activity. #}
+    {% for r in rows %}
+    <form method="post" action="/mapping" class="maprow">
+      <span class="dot" style="background: {{ r.color }}" aria-hidden="true"></span>
+      <span class="mapname">{{ r.label }}</span>
+      <input type="hidden" name="activity" value="{{ r.activity }}">
+      <label class="sr-only" for="map-{{ r.activity }}">{{ r.label }} counts as</label>
+      <select name="mapping" id="map-{{ r.activity }}">
+        {% for m in ['productive','neutral','wasted','unknown'] %}
+        <option value="{{ m }}" {{ 'selected' if r.mapping == m }}>{{ m }}</option>
         {% endfor %}
-      </tbody>
-    </table>
+      </select>
+      <button type="submit">Save</button>
+    </form>
+    {% endfor %}
   </div>
 
   <div class="panel">

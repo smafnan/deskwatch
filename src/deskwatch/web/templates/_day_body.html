@@ -5,7 +5,8 @@
   <div class="panel">
     <h2>How the day went</h2>
     {% if rollup.accounted_s > 0 %}
-    <div class="split">
+    {# Decorative: the totals right below carry the same information as text. #}
+    <div class="split" aria-hidden="true">
       {% for b in buckets %}
       {% if b.seconds > 0 %}
       <div style="background: {{ b.color }}; flex: {{ b.seconds }}"
@@ -16,7 +17,7 @@
     <div class="totals">
       {% for b in buckets %}
       <span class="total">
-        <span class="dot" style="background: {{ b.color }}"></span>
+        <span class="dot" style="background: {{ b.color }}" aria-hidden="true"></span>
         <span class="k">{{ b.name|capitalize }}</span>
         <span class="v">{{ b.human }}</span>
         <span class="muted small">{{ b.pct|round|int }}%</span>
@@ -50,7 +51,12 @@
 
   <div class="panel">
     <h2>Timeline</h2>
-    <div class="timeline">
+    {# Purely visual; "Everything, in order" below is the accessible equivalent. #}
+    <p class="sr-only">
+      A visual timeline of the day. The full list of segments is in the
+      "Everything, in order" section below.
+    </p>
+    <div class="timeline" aria-hidden="true">
       {% for b in bars %}
       <div class="seg"
            style="left: {{ '%.4f'|format(b.left) }}%; width: {{ '%.4f'|format(b.width) }}%; background: {{ b.color }}"

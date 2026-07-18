@@ -14,7 +14,8 @@ dependencies = [
     "jinja2>=3.1",
     "python-multipart>=0.0.9",  # FastAPI needs this for Form() posts
     # Global hotkey. Optional at runtime: if the OS denies it (macOS
-    # Accessibility permission), DeskWatch logs a warning and carries on.
+    # Accessibility permission, or a Wayland session on Linux), DeskWatch logs
+    # a warning and carries on.
     "pynput>=1.7",
 ]
 
@@ -24,8 +25,10 @@ deskwatch = "deskwatch.cli:main"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "freezegun>=1.5",
-    "httpx>=0.27",
+    "httpx>=0.27",           # fastapi.testclient's transport
+    "ruff>=0.6",
+    # zoneinfo has no OS timezone database to fall back on under Windows.
+    "tzdata>=2024.1; sys_platform == 'win32'",
 ]
 
 [build-system]
@@ -38,3 +41,22 @@ packages = ["src/deskwatch"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+    "E",   # pycodestyle
+    "F",   # pyflakes
+    "I",   # import sorting
+    "B",   # bugbear
+    "UP",  # pyupgrade
+]
+ignore = [
+    "E501",   # long lines in embedded HTML/JS templates; the limit above guides new code
+    # (str, Enum) is deliberate: StrEnum changes str()/format() semantics, and
+    # these enums are compared and serialised by .value throughout.
+    "UP042",
+]

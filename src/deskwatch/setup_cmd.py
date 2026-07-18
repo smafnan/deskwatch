@@ -7,6 +7,7 @@ network call: the tracker always loads the model from this local file path.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import ssl
 import urllib.error
@@ -19,7 +20,18 @@ from .detector import OBJECT_WEIGHTS, POSE_WEIGHTS
 
 log = logging.getLogger(__name__)
 
-BASE_URL = "https://github.com/ultralytics/assets/releases/latest/download"
+# Pinned release, never `latest`: these weights are pickle files, and loading a
+# pickle executes code. A moving `latest` would mean whatever Ultralytics (or an
+# attacker in their release pipeline) publishes next lands on the user's disk
+# and runs. Pin the tag, verify the hash, refuse anything else.
+WEIGHTS_RELEASE = "v8.3.0"
+BASE_URL = (
+    f"https://github.com/ultralytics/assets/releases/download/{WEIGHTS_RELEASE}"
+)
+WEIGHTS_SHA256 = {
+    "yolo11n.pt": "0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
+    "yolo11n-pose.pt": "869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0",
+}
 TIMEOUT_S = 120
 
 
@@ -38,24 +50,42 @@ def _ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _download(name: str, data_dir: Path, context) -> Path:
+    expected = WEIGHTS_SHA256[name]
     target = paths.weights_path(data_dir, name)
     if target.is_file() and target.stat().st_size > 0:
-        print(f"  already present: {name}")
-        return target
+        if _sha256(target) == expected:
+            print(f"  already present and verified: {name}")
+            return target
+        print(f"  {name} exists but does not match the pinned hash; re-downloading")
+        target.unlink()
 
     url = f"{BASE_URL}/{name}"
     tmp = target.with_suffix(".pt.part")
     try:
-        print(f"  downloading {name} ...")
+        print(f"  downloading {name} ({WEIGHTS_RELEASE}) ...")
         with urllib.request.urlopen(url, timeout=TIMEOUT_S, context=context) as resp:
             if resp.status != 200:
                 raise urllib.error.HTTPError(
                     url, resp.status, "bad status", resp.headers, None
                 )
             tmp.write_bytes(resp.read())
+        actual = _sha256(tmp)
+        if actual != expected:
+            raise RuntimeError(
+                f"{name}: SHA256 mismatch.\n  expected {expected}\n  got      {actual}\n"
+                "The download is corrupt or has been tampered with. Nothing was kept."
+            )
         tmp.replace(target)  # atomic: a half-downloaded file is never usable
-        print(f"  saved {name} ({target.stat().st_size / 1e6:.1f} MB)")
+        print(f"  saved and verified {name} ({target.stat().st_size / 1e6:.1f} MB)")
         return target
     except Exception:
         tmp.unlink(missing_ok=True)

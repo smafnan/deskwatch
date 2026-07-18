@@ -20,6 +20,12 @@ from .fsm import PauseReason, Segment
 SCHEMA_VERSION = 2
 MAPPINGS = ("productive", "neutral", "wasted", "unknown")
 
+#: Rolling retention for operational tables. Segments are never pruned -- they
+#: are the product. Heartbeats and consumed commands are plumbing, and without
+#: pruning they grow by ~1,440 rows a day forever.
+HEARTBEAT_RETENTION_S = 90 * 24 * 3600
+COMMAND_RETENTION_S = 7 * 24 * 3600
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
 
@@ -95,6 +101,13 @@ def connect(path: Path | str) -> sqlite3.Connection:
     return conn
 
 
+#: version N -> function that upgrades the schema from N to N+1, run inside a
+#: transaction by init_db. There are no historical versions in the wild yet, so
+#: the table is empty -- but the machinery exists, so schema 3 is an entry here
+#: rather than an ad-hoc script.
+MIGRATIONS: dict[int, callable] = {}
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     # executescript() issues an implicit COMMIT, so DDL cannot live inside our
     # transaction. It is all CREATE ... IF NOT EXISTS, so re-running is safe.
@@ -105,6 +118,23 @@ def init_db(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,)
             )
+        else:
+            version = int(row["version"])
+            if version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"database schema is version {version}, but this build only "
+                    f"understands up to {SCHEMA_VERSION}. Update DeskWatch."
+                )
+            while version < SCHEMA_VERSION:
+                migrate = MIGRATIONS.get(version)
+                if migrate is None:
+                    raise RuntimeError(
+                        f"no migration from schema version {version}; "
+                        "the database cannot be upgraded"
+                    )
+                migrate(conn)
+                version += 1
+                conn.execute("UPDATE schema_version SET version = ?", (version,))
         conn.execute("INSERT OR IGNORE INTO status(id) VALUES (1)")
         # Seed the mapping for any activity that does not have one yet, so a new
         # activity in a later version cannot silently vanish from the report.
@@ -170,25 +200,16 @@ def segments_between(
 def correct_segment(
     conn: sqlite3.Connection, segment_id: int, activity: str
 ) -> None:
-    """You told it what you were really doing. Your answer always wins."""
+    """You told it what you were really doing. Your answer always wins.
+
+    The detector's original confidence is deliberately left untouched: together
+    with auto_activity it is the record of how sure the camera was when it got
+    this one wrong, and the CSV export exists to let you analyse exactly that.
+    """
     with _tx(conn):
         conn.execute(
-            "UPDATE segments SET activity = ?, corrected = 1, confidence = 1.0"
-            " WHERE id = ?",
+            "UPDATE segments SET activity = ?, corrected = 1 WHERE id = ?",
             (activity, segment_id),
-        )
-
-
-def merge_segments(conn: sqlite3.Connection, ids: list[int], activity: str) -> None:
-    """Relabel several adjacent segments at once."""
-    if not ids:
-        return
-    marks = ",".join("?" * len(ids))
-    with _tx(conn):
-        conn.execute(
-            f"UPDATE segments SET activity = ?, corrected = 1, confidence = 1.0"
-            f" WHERE id IN ({marks})",
-            [activity, *ids],
         )
 
 
@@ -437,16 +458,73 @@ def _exists(conn: sqlite3.Connection, seg: Segment) -> bool:
 
 
 def delete_range(conn: sqlite3.Connection, start_utc: float, end_utc: float) -> int:
+    """Remove every trace of activity inside [start_utc, end_utc).
+
+    "Delete this day" is a privacy promise, so it must hold for segments that
+    merely *overlap* the range, not just those that start inside it -- a sleep
+    segment that began yesterday 23:00 must lose its tail, not survive intact.
+    Segments straddling a boundary are clipped; a segment spanning the whole
+    range is split in two. Returns the number of segments affected.
+    """
     with _tx(conn):
+        affected = 0
+
+        # A segment that covers the whole range: keep both ends, drop the middle.
+        spanning = list(
+            conn.execute(
+                "SELECT * FROM segments WHERE start_utc < ? AND end_utc > ?",
+                (start_utc, end_utc),
+            )
+        )
+        for row in spanning:
+            conn.execute(
+                "UPDATE segments SET end_utc = ? WHERE id = ?",
+                (start_utc, row["id"]),
+            )
+            conn.execute(
+                "INSERT INTO segments(start_utc, end_utc, activity, paused_reason,"
+                " confidence, auto_activity, corrected, note)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    end_utc,
+                    row["end_utc"],
+                    row["activity"],
+                    row["paused_reason"],
+                    row["confidence"],
+                    row["auto_activity"],
+                    row["corrected"],
+                    row["note"],
+                ),
+            )
+        affected += len(spanning)
+
         cur = conn.execute(
-            "DELETE FROM segments WHERE start_utc >= ? AND start_utc < ?",
+            "DELETE FROM segments WHERE start_utc >= ? AND end_utc <= ?",
             (start_utc, end_utc),
         )
+        affected += cur.rowcount
+
+        # Straddles the start: clip its tail off.
+        cur = conn.execute(
+            "UPDATE segments SET end_utc = ?"
+            " WHERE start_utc < ? AND end_utc > ? AND end_utc <= ?",
+            (start_utc, start_utc, start_utc, end_utc),
+        )
+        affected += cur.rowcount
+
+        # Straddles the end: clip its head off.
+        cur = conn.execute(
+            "UPDATE segments SET start_utc = ?"
+            " WHERE start_utc >= ? AND start_utc < ? AND end_utc > ?",
+            (end_utc, start_utc, end_utc, end_utc),
+        )
+        affected += cur.rowcount
+
         conn.execute(
             "DELETE FROM heartbeat WHERE ts_utc >= ? AND ts_utc < ?",
             (start_utc, end_utc),
         )
-        return cur.rowcount
+        return affected
 
 
 def delete_all(conn: sqlite3.Connection) -> None:
@@ -454,3 +532,26 @@ def delete_all(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM segments")
         conn.execute("DELETE FROM heartbeat")
         conn.execute("DELETE FROM commands")
+
+
+# ---------------------------------------------------------------------------
+# Housekeeping
+# ---------------------------------------------------------------------------
+
+
+def prune(conn: sqlite3.Connection, now: float) -> None:
+    """Drop old operational rows. Run once at tracker start-up.
+
+    Segments are never touched: they are the user's history. Heartbeats older
+    than the retention window can no longer render a "tracker off" gap anyone
+    will look at, and consumed commands are pure debris.
+    """
+    with _tx(conn):
+        conn.execute(
+            "DELETE FROM heartbeat WHERE ts_utc < ?", (now - HEARTBEAT_RETENTION_S,)
+        )
+        conn.execute(
+            "DELETE FROM commands WHERE consumed_utc IS NOT NULL"
+            " AND consumed_utc < ?",
+            (now - COMMAND_RETENTION_S,),
+        )
