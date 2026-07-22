@@ -26,7 +26,9 @@ jobs:
       # dragging GUI libraries onto the runner.
       - name: Install test dependencies
         run: |
-          uv venv
+          # --clear: setup-uv (with python-version) already creates a .venv on
+          # some runners, so a plain `uv venv` errors with "already exists".
+          uv venv --clear --python 3.12
           uv pip install -e . --no-deps
           uv pip install pytest httpx ruff "numpy>=1.26" opencv-python-headless "fastapi>=0.115" jinja2 "python-multipart>=0.0.9" tzdata
 

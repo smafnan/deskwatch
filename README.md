@@ -72,19 +72,37 @@ time when it was paused, the room was dark, or the tracker was off.
 
 ## Install
 
-Needs **Python 3.12** and [**uv**](https://docs.astral.sh/uv/). Runs on
-**macOS**, **Linux**, and **Windows**; macOS is where it gets the most real-world use.
+Runs on **macOS**, **Linux**, and **Windows**; macOS is where it gets the most
+real-world use.
+
+**One command** (does everything below — installs `uv`, syncs, downloads the
+models, verifies):
+
+```bash
+git clone <this repo> && cd deskwatch
+./install.sh                      # macOS / Linux    (--autostart to start at login)
+# Windows:  powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+<details><summary>Or the manual steps</summary>
+
+Needs **Python 3.12** and [**uv**](https://docs.astral.sh/uv/).
 
 ```bash
 brew install uv                  # macOS; see docs.astral.sh/uv for Linux/Windows
-git clone <this repo> && cd deskwatch
-
 uv sync                          # NETWORK — downloads packages (~1-2 GB, incl. torch). Once.
 uv run deskwatch setup           # NETWORK — downloads the two AI models (~12 MB),
                                  #   pinned to a fixed release and verified by SHA256.
                                  #   This is the LAST step that touches the internet.
-uv run deskwatch calibrate       # No network. Pick a camera, draw your zones.
-uv run deskwatch start           # No network. Runs the tracker + dashboard.
+```
+</details>
+
+Then, once:
+
+```bash
+uv run deskwatch calibrate        # No network. Pick a camera, draw your zones.
+uv run deskwatch start --open     # No network. Runs the tracker + dashboard, opens it.
+uv run deskwatch doctor           # Check the install any time something seems off.
 ```
 
 Then open **http://127.0.0.1:8752**.
