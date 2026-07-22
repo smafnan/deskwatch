@@ -183,8 +183,11 @@ def cmd_spike(args) -> int:
                 continue
             people, postures, objs = perception.perceive(frame)
             mean, std = frame_stats(frame)
-            motion, prev = motion_energy(frame, prev)
-            r = observer.observe(mean, std, people, postures, objs, motion)
+            # motion_energy returns (energy, small_frame, diff). Pass the diff on
+            # so `spike` measures stillness on the person's box exactly like the
+            # tracker does -- otherwise the two would disagree about sleep.
+            motion, prev, diff = motion_energy(frame, prev)
+            r = observer.observe(mean, std, people, postures, objs, motion, diff=diff)
             took = (time.time() - started) * 1000
             print(
                 f"{time.strftime('%H:%M:%S')}  {r.observation.value:<14} "

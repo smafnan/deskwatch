@@ -45,19 +45,33 @@ def _pid_alive_windows(pid: int) -> bool:
     the running tracker. Ask the kernel instead.
     """
     import ctypes
-    import ctypes.wintypes
+    from ctypes import wintypes
 
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     STILL_ACTIVE = 259
-    kernel32 = ctypes.windll.kernel32
+    ERROR_ACCESS_DENIED = 5
+
+    # use_last_error=True is load-bearing: ctypes.get_last_error() reads ctypes'
+    # per-thread copy of GetLastError, which is only refreshed after a call
+    # through a handle created with this flag. Without it the access-denied
+    # branch below would read a stale 0 and always miss -- a live but
+    # unopenable (e.g. elevated) tracker would look dead and get a second
+    # instance started on top of it. argtypes/restype keep the HANDLE full-width
+    # on 64-bit Windows instead of ctypes' default 32-bit c_int.
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, wintypes.LPDWORD]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         # Access denied means it exists but is not ours; anything else, gone.
-        ERROR_ACCESS_DENIED = 5
         return ctypes.get_last_error() == ERROR_ACCESS_DENIED
     try:
-        code = ctypes.wintypes.DWORD()
+        code = wintypes.DWORD()
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
             return False
         return code.value == STILL_ACTIVE

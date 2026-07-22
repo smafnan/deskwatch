@@ -14,6 +14,7 @@ import base64
 import json
 import threading
 import time
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -69,6 +70,28 @@ def _jpeg_data_uri(frame) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def _js_json(obj) -> str:
+    """JSON for embedding inside an inline <script> element.
+
+    json.dumps ALONE is not safe here: it leaves '<' and '/' literal, so a
+    value containing "</script>" would terminate the script element from the
+    HTML tokenizer's point of view (the tokenizer does not understand JS string
+    literals -- it just scans for </script). A zone named
+    "</script><img src=x onerror=...>" would then execute. Escaping <, >, & to
+    their \\u escapes keeps the JSON valid while making a breakout impossible;
+    \\u2028/\\u2029 are line separators that are legal in JSON but break JS
+    string literals.
+    """
+    return (
+        json.dumps(obj)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 def _snapshot(index: int):
     c = cam.Camera(index)
     try:
@@ -85,37 +108,36 @@ def _snapshot(index: int):
 
 class ZonePayload(BaseModel):
     zones: list[dict]
+    #: The camera the user picked, carried in the (Origin-checked) POST rather
+    #: than read from cross-request server state. A GET /zones/{i} is reachable
+    #: cross-origin, so trusting a value it set would let another page steer
+    #: which camera gets persisted; sourcing it from the save POST closes that.
+    camera_index: int | None = None
 
 
-def run(data_dir_override: str | None = None) -> int:
-    import uvicorn
+def create_app(
+    config: Config,
+    data_dir: Path,
+    candidates: dict[int, str],
+    state: dict,
+    shutdown: threading.Event,
+) -> FastAPI:
+    """Build the calibration web app.
 
-    data_dir = paths.ensure_data_dir(data_dir_override)
-    config = Config.load(data_dir)
-
-    print("Probing cameras 0-5 ...")
-    candidates: dict[int, str] = {}
-    for index in range(6):
-        frame = _snapshot(index)
-        if frame is not None:
-            candidates[index] = _jpeg_data_uri(frame)
-            print(f"  camera {index}: ok")
-
-    if not candidates:
-        print("No cameras found.\n" + cam.PERMISSION_HELP)
-        return 1
-
+    Split out of run() so it can be driven by a TestClient without a real
+    camera or a uvicorn server. `candidates` maps a probed camera index to its
+    in-memory JPEG data URI; `state`/`shutdown` are how run() learns the user
+    finished.
+    """
     app = FastAPI()
     install_localhost_guard(app, config.web_host, config.web_port)
-    state: dict = {"index": None, "done": False}
-    shutdown = threading.Event()
 
-    # json.dumps, never string interpolation: zone names are user text and must
-    # not be able to break out of the script context.
-    kinds_json = json.dumps(
+    # _js_json, never string interpolation: zone names are user text and must
+    # not be able to break out of the <script> context (see _js_json).
+    kinds_json = _js_json(
         [{"value": k.value, "label": ZONE_LABELS[k.value]} for k in ZoneKind]
     )
-    colors_json = json.dumps(ZONE_COLORS)
+    colors_json = _js_json(ZONE_COLORS)
 
     @app.get("/", response_class=HTMLResponse)
     def pick_camera() -> str:
@@ -136,7 +158,6 @@ exist only in memory and are never saved.</p>
         frame = _snapshot(index)
         if frame is None:
             return '<p>Could not read from that camera. <a href="/">Go back</a></p>'
-        state["index"] = index
         uri = _jpeg_data_uri(frame)
         h, w = frame.shape[:2]
         del frame
@@ -177,7 +198,7 @@ kneeling = praying. <b>Desk</b> + sitting = at desk. Without zones, only
 const KINDS = {kinds_json};
 const COLORS = {colors_json};
 const W = {w}, H = {h};
-let zones = {json.dumps(existing)};
+let zones = {_js_json(existing)};
 let pts = [];
 
 const img = new Image();
@@ -274,7 +295,7 @@ document.getElementById('add').onclick = () => {{
 document.getElementById('save').onclick = async () => {{
   const res = await fetch('/save', {{
     method: 'POST', headers: {{'Content-Type': 'application/json'}},
-    body: JSON.stringify({{zones: zones}})
+    body: JSON.stringify({{zones: zones, camera_index: {index}}})
   }});
   document.getElementById('msg').textContent = res.ok
     ? 'Saved. You can close this tab.' : 'Save failed.';
@@ -283,8 +304,10 @@ document.getElementById('save').onclick = async () => {{
 
     @app.post("/save")
     def save(payload: ZonePayload) -> JSONResponse:
-        if state["index"] is None:
-            # /save before a camera was picked on /zones/{index}.
+        # The camera must be one we actually probed. This also rejects a /save
+        # that arrives before any camera was picked (camera_index is None),
+        # which would otherwise have crashed on int(None).
+        if payload.camera_index is None or payload.camera_index not in candidates:
             return JSONResponse(
                 {"ok": False, "error": "pick a camera first"}, status_code=400
             )
@@ -297,12 +320,37 @@ document.getElementById('save').onclick = async () => {{
             for z in payload.zones
             if len(z.get("polygon", [])) >= 3
         ]
-        config.camera_index = int(state["index"])
+        config.camera_index = int(payload.camera_index)
         config.zones = clean
         config.save(data_dir)
         state["done"] = True
         shutdown.set()
         return JSONResponse({"ok": True, "zones": len(clean)})
+
+    return app
+
+
+def run(data_dir_override: str | None = None) -> int:
+    import uvicorn
+
+    data_dir = paths.ensure_data_dir(data_dir_override)
+    config = Config.load(data_dir)
+
+    print("Probing cameras 0-5 ...")
+    candidates: dict[int, str] = {}
+    for index in range(6):
+        frame = _snapshot(index)
+        if frame is not None:
+            candidates[index] = _jpeg_data_uri(frame)
+            print(f"  camera {index}: ok")
+
+    if not candidates:
+        print("No cameras found.\n" + cam.PERMISSION_HELP)
+        return 1
+
+    state: dict = {"done": False}
+    shutdown = threading.Event()
+    app = create_app(config, data_dir, candidates, state, shutdown)
 
     host, port = config.web_host, config.web_port
     print(f"\nOpen http://{host}:{port} in your browser to finish calibration.")

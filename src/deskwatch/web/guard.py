@@ -24,10 +24,20 @@ _MUTATING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 
 def _allowed_hosts(host: str, port: int) -> frozenset[str]:
-    hosts = {host, "127.0.0.1", "localhost", "[::1]"}
-    return frozenset(
-        variant for h in hosts for variant in (h, f"{h}:{port}")
-    )
+    """The Host/Origin authority values we accept, e.g. {"127.0.0.1:8752", ...}.
+
+    Only the host:port forms: per the same-origin policy, :80 and :8752 are
+    DIFFERENT origins, so accepting a bare "127.0.0.1" (which a browser sends
+    only when the origin's port is the http default 80) would let a page on
+    loopback:80 pass the Origin check against a server on 8752. The bare host is
+    admitted solely when we ourselves bind port 80, the one case a browser omits
+    the port for a same-origin request.
+    """
+    names = {host, "127.0.0.1", "localhost", "[::1]"}
+    variants = {f"{h}:{port}" for h in names}
+    if port == 80:
+        variants |= names
+    return frozenset(variants)
 
 
 def install_localhost_guard(app: FastAPI, host: str, port: int) -> None:

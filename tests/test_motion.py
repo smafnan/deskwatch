@@ -72,3 +72,18 @@ def test_without_a_diff_whole_frame_motion_still_counts():
         )
     # Motion applied to the person, so this is lying awake, never sleep.
     assert reading.observation is Activity.IN_BED_AWAKE
+
+
+def test_motion_energy_returns_a_three_tuple_contract():
+    """Regression: motion_energy returns (energy, small, diff). Every caller
+    (tracker, the spike CLI, tests) unpacks three values -- a 2-value unpack
+    crashed `deskwatch spike` on its first frame."""
+    frame = np.full((48, 64, 3), 100, dtype=np.uint8)
+    from deskwatch.observations import motion_energy
+
+    first = motion_energy(frame, None)
+    assert len(first) == 3
+    energy, small, diff = first
+    assert energy == 0.0 and diff is None
+    energy2, small2, diff2 = motion_energy(frame, small)
+    assert diff2 is not None

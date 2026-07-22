@@ -251,3 +251,69 @@ def test_localhost_host_variants_are_accepted(client):
     for host in ("127.0.0.1:8752", "localhost:8752"):
         r = client.get("/", headers={"Host": host}, follow_redirects=False)
         assert r.status_code == 307, host
+
+
+# --------------------------------------------------------------------------
+# Guard: the port-less-origin bypass (regression)
+# --------------------------------------------------------------------------
+
+
+def test_allowed_hosts_has_no_portless_variants_off_port_80():
+    from deskwatch.web.guard import _allowed_hosts
+
+    allowed = _allowed_hosts("127.0.0.1", 8752)
+    assert "127.0.0.1:8752" in allowed
+    # The bare, port-less forms must NOT be accepted: :80 and :8752 are
+    # different origins, and admitting "127.0.0.1" let a loopback:80 page pass.
+    assert "127.0.0.1" not in allowed
+    assert "localhost" not in allowed
+
+
+def test_allowed_hosts_admits_bare_host_only_when_bound_to_port_80():
+    from deskwatch.web.guard import _allowed_hosts
+
+    allowed = _allowed_hosts("127.0.0.1", 80)
+    assert "127.0.0.1" in allowed  # browser omits :80, so this is legitimate
+
+
+def test_a_port_80_loopback_origin_cannot_bypass_the_guard(client, conn):
+    """The exact bypass the review found: an Origin with the port omitted."""
+    seed_segment(conn)
+    r = client.post(
+        "/delete-all",
+        data={"confirm": "DELETE EVERYTHING"},
+        headers={"Origin": "http://127.0.0.1"},  # implicit :80, a different origin
+    )
+    assert r.status_code == 403
+    assert len(db.segments_between(conn, DAY_START, DAY_END)) == 1
+
+
+# --------------------------------------------------------------------------
+# Accessibility markers in the rendered markup (regression guards)
+# --------------------------------------------------------------------------
+
+
+def test_day_page_hides_decorative_bars_from_screen_readers(client, conn):
+    seed_segment(conn)
+    html = client.get(f"/day/{TODAY:%Y-%m-%d}").text
+    # The colour-only timeline and split bar must be aria-hidden, with a text
+    # equivalent pointing at the ordered segment list.
+    assert 'class="timeline" aria-hidden="true"' in html
+    assert "sr-only" in html
+
+
+def test_base_layout_has_a_skip_link(client):
+    html = client.get("/settings").text
+    assert 'class="skip"' in html
+    assert 'id="main"' in html
+
+
+def test_stylesheet_ships_a_light_theme():
+    from pathlib import Path
+
+    css = (
+        Path(__file__).resolve().parent.parent
+        / "src/deskwatch/web/static/app.css"
+    ).read_text()
+    assert "prefers-color-scheme: light" in css
+    assert "color-scheme: light dark" in css
