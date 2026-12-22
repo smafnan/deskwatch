@@ -213,12 +213,23 @@ def correct_segment(
         )
 
 
-def correction_rate(conn: sqlite3.Connection, since_utc: float) -> tuple[int, int]:
-    """(corrected, total) since a time. This is how you know if it is any good."""
+def correction_rate(
+    conn: sqlite3.Connection, since_utc: float, until_utc: float | None = None
+) -> tuple[int, int]:
+    """(corrected, total) for segments starting in [since, until).
+
+    This is how you know if it is any good. Without `until` the count runs to
+    the present, which is right for "today" and wrong for any earlier day --
+    a past day would report every correction made since.
+    """
+    where, params = "start_utc >= ?", [since_utc]
+    if until_utc is not None:
+        where += " AND start_utc < ?"
+        params.append(until_utc)
     row = conn.execute(
         "SELECT COUNT(*) AS total, COALESCE(SUM(corrected), 0) AS corrected"
-        " FROM segments WHERE start_utc >= ?",
-        (since_utc,),
+        f" FROM segments WHERE {where}",
+        params,
     ).fetchone()
     return int(row["corrected"]), int(row["total"])
 
@@ -340,6 +351,16 @@ def take_commands(conn: sqlite3.Connection, now: float) -> list[sqlite3.Row]:
                 (now,),
             )
         return rows
+
+
+def discard_commands(conn: sqlite3.Connection, command: str, now: float) -> None:
+    """Mark every pending `command` as consumed without acting on it."""
+    with _tx(conn):
+        conn.execute(
+            "UPDATE commands SET consumed_utc = ?"
+            " WHERE consumed_utc IS NULL AND command = ?",
+            (now, command),
+        )
 
 
 # ---------------------------------------------------------------------------

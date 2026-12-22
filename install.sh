@@ -8,8 +8,10 @@
 #     ./install.sh                # install + verify, then tell you what's next
 #     ./install.sh --autostart    # also start at login (launchd / systemd)
 #     ./install.sh --calibrate    # also launch calibration when done
+#     ./install.sh --calibrate --autostart    # both, in that order
 #
-# It is safe to re-run: every step is idempotent.
+# It is safe to re-run: every step is idempotent. If DeskWatch is already
+# running, --calibrate stops it first (calibration needs the camera to itself).
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,29 +58,55 @@ uv run --no-sync deskwatch setup
 say "Verifying the install (deskwatch doctor)"
 uv run --no-sync deskwatch doctor --no-camera || true
 
-# 5. optional: start at login ---------------------------------------------
+# 5. optional: calibrate now ----------------------------------------------
+# Before autostart on purpose: calibration needs the camera to itself, and the
+# autostart step starts tracking straight away.
+CALIBRATED=0
+if [[ "$CALIBRATE" == "1" ]]; then
+  say "Launching calibration — draw your zones in the browser"
+  # Re-running this script while DeskWatch runs is allowed, and it would be
+  # holding the camera: stop it first. Does nothing if it is not running.
+  uv run --no-sync deskwatch stop || true
+  if uv run --no-sync deskwatch calibrate; then
+    CALIBRATED=1
+  else
+    echo "Calibration did not finish. You can run it later (see below)."
+  fi
+fi
+
+# 6. optional: start at login — and right now ------------------------------
+STARTED=0
 if [[ "$AUTOSTART" == "1" ]]; then
   say "Setting up start-at-login"
   case "$OS" in
-    Darwin) ./scripts/install_agent.sh ;;
-    Linux)  ./scripts/install_agent_linux.sh ;;
+    Darwin) ./scripts/install_agent.sh; STARTED=1 ;;
+    Linux)  ./scripts/install_agent_linux.sh; STARTED=1 ;;
     *) echo "no autostart installer for $OS; start it manually with 'uv run deskwatch start'." ;;
   esac
 fi
 
-# 6. optional: calibrate now ----------------------------------------------
-if [[ "$CALIBRATE" == "1" ]]; then
-  say "Launching calibration — draw your zones in the browser"
-  uv run --no-sync deskwatch calibrate
-fi
+printf '\n\033[32m✓ DeskWatch is installed.\033[0m\n'
+if [[ "$STARTED" == "1" ]]; then
+  cat <<EOF
 
-cat <<EOF
-
-$(printf '\033[32m✓ DeskWatch is installed.\033[0m')
-
-Next:
-  uv run deskwatch calibrate    # pick a camera, draw your zones (do this once)
-  uv run deskwatch start --open # run it, and open the dashboard
-
-Dashboard: http://127.0.0.1:8752
+It is running now and starts at every login.
+  uv run deskwatch status   # what it sees right now
+  uv run deskwatch stop     # stop it until the next login
 EOF
+  if [[ "$CALIBRATED" == "0" ]]; then
+    cat <<EOF
+
+Draw your zones once (calibration needs the camera to itself):
+  uv run deskwatch stop
+  uv run deskwatch calibrate
+  uv run deskwatch start
+EOF
+  fi
+else
+  printf '\nNext:\n'
+  if [[ "$CALIBRATED" == "0" ]]; then
+    echo "  uv run deskwatch calibrate    # pick a camera, draw your zones (do this once)"
+  fi
+  echo "  uv run deskwatch start --open # run it, and open the dashboard"
+fi
+printf '\nDashboard: http://127.0.0.1:8752\n'

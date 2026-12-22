@@ -35,9 +35,11 @@ def setup(data_dir: Path, name: str, level: int = logging.INFO) -> logging.Logge
     file_handler.setFormatter(fmt)
     root.addHandler(file_handler)
 
-    stream = logging.StreamHandler(sys.stderr)
-    stream.setFormatter(fmt)
-    root.addHandler(stream)
+    # No console (pythonw, a logon task): the file above is the only log.
+    if sys.stderr is not None:
+        stream = logging.StreamHandler(sys.stderr)
+        stream.setFormatter(fmt)
+        root.addHandler(stream)
 
     # Ultralytics and uvicorn are chatty at INFO and say nothing we need.
     logging.getLogger("ultralytics").setLevel(logging.WARNING)

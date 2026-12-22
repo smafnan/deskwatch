@@ -1,5 +1,7 @@
 {# One segment, with a one-click correction menu. Your answer always wins. #}
-<div class="session" id="segment-{{ seg.id }}">
+{# A segment can be listed twice on one page (in "Check these" and in the full
+   list), so the caller names the list: two elements may not share an id. #}
+<div class="session" id="{{ row_prefix|default('segment') }}-{{ seg.id }}">
   <span class="dot" style="background: {{ seg.color }}" aria-hidden="true"></span>
   <span class="when">{{ seg.start_clock }} &ndash; {{ seg.end_clock }}</span>
   <span class="dur">{{ seg.human }}</span>
@@ -16,17 +18,17 @@
 
   <details class="fix">
     <summary>Not right?</summary>
-    <div class="chips">
+    {# One form for the row, and the button you press says which activity:
+       a form per button made every row ten times heavier than it needs to be,
+       on a page that is re-sent every 30 seconds. #}
+    <form class="chips" hx-post="/correct" hx-target="#day-body" hx-swap="outerHTML">
+      <input type="hidden" name="segment_id" value="{{ seg.id }}">
+      <input type="hidden" name="day_str" value="{{ day }}">
       {% for a in correctable %}
       {% if a != seg.activity %}
-      <form hx-post="/correct" hx-target="#day-body" hx-swap="outerHTML" style="display:inline">
-        <input type="hidden" name="segment_id" value="{{ seg.id }}">
-        <input type="hidden" name="activity" value="{{ a }}">
-        <input type="hidden" name="day_str" value="{{ day }}">
-        <button class="chip" type="submit">{{ activity_labels[a] }}</button>
-      </form>
+      <button class="chip" type="submit" name="activity" value="{{ a }}">{{ activity_labels[a] }}</button>
       {% endif %}
       {% endfor %}
-    </div>
+    </form>
   </details>
 </div>

@@ -351,3 +351,35 @@ def test_a_registered_migration_runs_and_bumps_the_version(tmp_path):
     assert ran == [True]
     assert c.execute("SELECT version FROM schema_version").fetchone()[0] == db.SCHEMA_VERSION
     c.close()
+
+
+# --------------------------------------------------------------------------
+# Day-bounded correction counts, and discarding commands
+# --------------------------------------------------------------------------
+
+
+def test_correction_rate_for_a_past_day_stops_at_the_end_of_that_day(conn):
+    """Regression: with no upper bound, a past day's "you corrected N of M"
+    counted every segment recorded since -- so yesterday's page changed every
+    time you corrected something today."""
+    day = 86400.0
+    first = db.insert_segment(conn, Segment(T0, T0 + 600, Activity.AT_DESK))
+    db.insert_segment(conn, Segment(T0 + 600, T0 + 1200, Activity.AWAY))
+    later = db.insert_segment(conn, Segment(T0 + day, T0 + day + 600, Activity.EATING))
+    db.correct_segment(conn, first, Activity.ON_PHONE.value)
+    db.correct_segment(conn, later, Activity.COOKING.value)
+
+    assert db.correction_rate(conn, T0, T0 + day) == (1, 2)
+    assert db.correction_rate(conn, T0 + day, T0 + 2 * day) == (1, 1)
+    # Open-ended still means "from here to now".
+    assert db.correction_rate(conn, T0) == (2, 3)
+
+
+def test_discarding_a_command_consumes_it_without_touching_the_others(conn):
+    db.push_command(conn, "shutdown")
+    db.push_command(conn, "pause")
+    db.push_command(conn, "shutdown")
+
+    db.discard_commands(conn, "shutdown", T0)
+
+    assert [r["command"] for r in db.take_commands(conn, T0 + 1)] == ["pause"]

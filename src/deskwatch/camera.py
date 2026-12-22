@@ -289,35 +289,49 @@ def prime_authorization(index: int) -> bool:
     """
     if sys.platform != "darwin":
         return True
-    c = Camera(index)
+    return probe(index)
+
+
+def probe(index: int, max_width: int = 1920, max_height: int = 1080) -> bool:
+    """Really open camera `index`, read a frame, and let go of it again.
+
+    This is the honest answer to "does the camera work?" on every platform --
+    unlike prime_authorization, which is a no-op off macOS and so must never be
+    used as a health check. The frame is discarded here; nothing is kept.
+    """
+    c = Camera(index, max_width, max_height)
     try:
         return c.open()
     except Exception:
-        log.debug("priming camera %d failed", index, exc_info=True)
+        log.debug("probing camera %d failed", index, exc_info=True)
         return False
     finally:
         c.release()
 
 
-PERMISSION_HELP = (
-    "Could not open the camera.\n"
-    "  * Grant camera access: System Settings -> Privacy & Security -> Camera,\n"
-    "    and enable it for your terminal (or whatever launches DeskWatch).\n"
-    "  * Check no other app is holding the camera.\n"
-    "  * Check the camera index in your config (run `deskwatch calibrate`)."
-)
+def _permission_help() -> str:
+    if sys.platform == "darwin":
+        grant = (
+            "  * Grant camera access: System Settings -> Privacy & Security -> Camera,\n"
+            "    and enable it for your terminal (or whatever launches DeskWatch).\n"
+        )
+    elif sys.platform == "win32":
+        grant = (
+            "  * Grant camera access: Settings -> Privacy & security -> Camera, and turn\n"
+            "    on \"Let desktop apps access your camera\".\n"
+        )
+    else:
+        grant = (
+            "  * Check your user can read the device (ls -l /dev/video*); on most\n"
+            "    distributions that means being in the `video` group.\n"
+        )
+    return (
+        "Could not open the camera.\n"
+        + grant
+        + "  * Check no other app is holding the camera.\n"
+        "  * Check the camera index in your config (run `deskwatch calibrate`)."
+    )
 
 
-def probe_cameras(max_index: int = 5) -> list[int]:
-    """Indices that actually yield a frame. Used by `deskwatch calibrate`."""
-    found: list[int] = []
-    for i in range(max_index + 1):
-        cam = Camera(i)
-        try:
-            if cam.open() and cam.read() is not None:
-                found.append(i)
-        except Exception:
-            log.debug("probe of camera %d failed", i, exc_info=True)
-        finally:
-            cam.release()
-    return found
+#: What to tell someone whose camera will not open, for the OS they are on.
+PERMISSION_HELP = _permission_help()

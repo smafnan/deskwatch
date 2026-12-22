@@ -46,9 +46,10 @@
     <p class="empty">No zones drawn yet &mdash; most activities cannot be detected without them.</p>
     {% endif %}
     <p class="small" style="margin-top:14px">
-      To change zones, stop the tracker (it holds the camera) and run:
+      Calibration needs the camera to itself, so stop DeskWatch around it:
     </p>
-    <p><code>uv run deskwatch calibrate</code></p>
+    <p><code>uv run deskwatch stop</code> &rarr; <code>uv run deskwatch calibrate</code>
+       &rarr; <code>uv run deskwatch start</code></p>
     <p class="small muted">Camera {{ config.camera_index }} &middot; data in <code>{{ data_dir }}</code></p>
   </div>
 

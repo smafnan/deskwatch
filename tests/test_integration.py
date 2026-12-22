@@ -7,12 +7,15 @@ geometry, real activity rules, real state machine, real database.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 
 from deskwatch import db
 from deskwatch.activities import Activity, DetectedObject, Person, ZoneKind
 from deskwatch.camera import CaptureThread, FakeCamera
 from deskwatch.config import Config
+from deskwatch.hotkey import NullHotkey
 from deskwatch.posture import Keypoint as K
 from deskwatch.posture import Posture, PostureResult
 from deskwatch.tracker import Tracker
@@ -303,4 +306,130 @@ def test_the_hotkey_works_from_a_foreign_thread(tmp_path):
         assert tracker.paused is False, "a second press must resume"
     finally:
         tracker.capture.stop()
+        tracker.conn.close()
+
+
+# --------------------------------------------------------------------------
+# Stopping, and what survives a restart
+# --------------------------------------------------------------------------
+
+
+def test_a_shutdown_command_ends_the_loop_cleanly(tmp_path):
+    """How the tracker is asked to stop where no signal can reach it (a
+    DeskWatch started without a console on Windows)."""
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        drive(tracker, fake, 10)
+        assert tracker.running is True
+        db.push_command(tracker.conn, "shutdown")
+        tracker._tick(T0 + 10)
+        assert tracker.running is False
+    finally:
+        tracker.conn.close()
+
+
+def test_a_shutdown_meant_for_an_earlier_tracker_is_ignored(tmp_path):
+    """A request that outlived the tracker it was sent to must not make the
+    next one exit the moment it starts -- that would be a restart loop."""
+    conn = db.connect(tmp_path / "deskwatch.db")
+    db.init_db(conn)
+    db.push_command(conn, "shutdown")  # queued before this tracker exists
+    conn.close()
+
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        tracker._started_at = time.time() + 5  # unambiguously after the push
+        drive(tracker, fake, 5)
+        assert tracker.running is True
+        assert db.take_commands(tracker.conn, T0 + 5) == [], "consumed, not left to fire later"
+    finally:
+        tracker.conn.close()
+
+
+def test_stopping_leaves_no_shutdown_request_behind(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    drive(tracker, fake, 10)
+    # The request arrives, but a signal wins the race and the loop never reads it.
+    db.push_command(tracker.conn, "shutdown")
+    tracker._shutdown()
+
+    conn = db.connect(tmp_path / "deskwatch.db")
+    try:
+        assert db.take_commands(conn, T0 + 20) == []
+    finally:
+        conn.close()
+
+
+def test_the_hotkey_can_be_switched_off_in_config(tmp_path):
+    """`hotkey_enabled` was written to every config file and read by nothing."""
+    tracker = Tracker(
+        tmp_path, Config(hotkey_enabled=False),
+        source=FakeCamera([]), perception=StubPerception(),
+    )
+    try:
+        assert isinstance(tracker.hotkey, NullHotkey)
+        tracker.hotkey.start()  # must not import pynput or hook the keyboard
+        assert tracker.hotkey.active is False
+    finally:
+        tracker.conn.close()
+
+
+def _status_as_left_by(tmp_path, *, paused, clean, age_s=5.0):
+    """Write the status row a previous tracker would have left behind."""
+    conn = db.connect(tmp_path / "deskwatch.db")
+    db.init_db(conn)
+    then = time.time() - age_s
+    db.write_status(
+        conn,
+        state=None if clean else Activity.PAUSED,
+        paused_reason=None,
+        state_since_utc=None if clean else then - 60,
+        reading=None,
+        open_segment_start_utc=None if clean else then - 60,
+        pending=None,
+        camera_status="released",
+        fps=1.0,
+        paused=paused,
+        now=then,
+    )
+    conn.close()
+
+
+def test_a_tracker_killed_while_paused_comes_back_paused(tmp_path):
+    """You paused it for a call; then it crashed and was restarted. Coming back
+    with the camera on would undo your pause without telling you."""
+    _status_as_left_by(tmp_path, paused=True, clean=False)
+    tracker, _, _ = make_tracker(tmp_path, [])
+    try:
+        assert tracker._was_paused_when_killed() is True
+    finally:
+        tracker.conn.close()
+
+
+def test_a_clean_stop_and_start_begins_unpaused(tmp_path):
+    _status_as_left_by(tmp_path, paused=True, clean=True)
+    tracker, _, _ = make_tracker(tmp_path, [])
+    try:
+        assert tracker._was_paused_when_killed() is False
+    finally:
+        tracker.conn.close()
+
+
+def test_a_pause_does_not_silently_outlive_the_night(tmp_path):
+    """Paused, then the computer was switched off (a hard kill, on Windows).
+    Next morning it starts fresh: a pause nobody remembers would cost the day."""
+    _status_as_left_by(tmp_path, paused=True, clean=False, age_s=8 * 3600)
+    tracker, _, _ = make_tracker(tmp_path, [])
+    try:
+        assert tracker._was_paused_when_killed() is False
+    finally:
+        tracker.conn.close()
+
+
+def test_a_tracker_killed_while_running_comes_back_running(tmp_path):
+    _status_as_left_by(tmp_path, paused=False, clean=False)
+    tracker, _, _ = make_tracker(tmp_path, [])
+    try:
+        assert tracker._was_paused_when_killed() is False
+    finally:
         tracker.conn.close()

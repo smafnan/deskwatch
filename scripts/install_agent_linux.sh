@@ -61,4 +61,5 @@ echo "  status: systemctl --user status deskwatch"
 echo "  logs:   journalctl --user -u deskwatch -f"
 echo
 echo "DeskWatch now starts at login. Dashboard: http://127.0.0.1:8752"
+echo "Stop it for now with: uv run deskwatch stop   (it starts again at next login)"
 echo "Remove with: ./scripts/uninstall_agent_linux.sh"

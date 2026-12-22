@@ -99,6 +99,11 @@ def weights_path(data_dir: Path, filename: str) -> Path:
     return data_dir / filename
 
 
+def stop_request_path(data_dir: Path) -> Path:
+    """Created by `deskwatch stop`; the supervisor exits when it appears."""
+    return data_dir / "stop.request"
+
+
 def log_path(data_dir: Path, name: str) -> Path:
     logs = data_dir / "logs"
     logs.mkdir(parents=True, exist_ok=True)

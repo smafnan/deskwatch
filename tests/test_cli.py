@@ -8,10 +8,18 @@ sound, even with soft warnings (no zones, no camera).
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import sys
+import time
 
-from deskwatch import setup_cmd
+import pytest
+
+from deskwatch import camera, cli, db, paths, setup_cmd
+from deskwatch.activities import Activity
 from deskwatch.cli import build_parser, main
+from deskwatch.observations import Reading
+from deskwatch.singleton import InstanceLock
 
 # -- argument wiring -------------------------------------------------------
 
@@ -89,3 +97,204 @@ def test_doctor_flags_a_tampered_model(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "not the pinned build" in out
+
+
+# -- doctor: the camera check must be a real check --------------------------
+
+
+def _ready_install(tmp_path, monkeypatch):
+    _write_fake_models(tmp_path, monkeypatch)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"zones": [{"name": "Desk", "kind": "desk",
+                               "polygon": [[0, 0], [1, 0], [1, 1]]}]})
+    )
+
+
+def _no_prime(index):
+    raise AssertionError(
+        "doctor used prime_authorization, which is a no-op off macOS and so "
+        "says nothing about whether the camera works"
+    )
+
+
+def test_doctor_fails_when_the_camera_will_not_open(tmp_path, monkeypatch, capsys):
+    """Regression: on Windows and Linux doctor reported "camera: opens" without
+    ever touching the camera, because the function it called only does
+    anything on macOS."""
+    _ready_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(camera, "prime_authorization", _no_prime)
+    monkeypatch.setattr(camera, "probe", lambda index, w, h: False)
+
+    rc = main(["--data-dir", str(tmp_path), "doctor"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "will not open" in out
+
+
+def test_doctor_passes_when_the_camera_delivers_a_frame(tmp_path, monkeypatch, capsys):
+    _ready_install(tmp_path, monkeypatch)
+    monkeypatch.setattr(camera, "prime_authorization", _no_prime)
+    asked = []
+    monkeypatch.setattr(camera, "probe", lambda index, w, h: asked.append((index, w, h)) or True)
+
+    rc = main(["--data-dir", str(tmp_path), "doctor"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "opens and delivers a frame" in out
+    # Probed at the size the tracker will capture at, not some other mode.
+    assert asked == [(0, 1280, 720)]
+
+
+def test_doctor_asks_a_running_tracker_instead_of_fighting_it_for_the_camera(
+    tmp_path, monkeypatch, capsys
+):
+    _ready_install(tmp_path, monkeypatch)
+
+    def no_probe(*args):
+        raise AssertionError("the tracker has the camera; a second open would fail or steal it")
+
+    monkeypatch.setattr(camera, "probe", no_probe)
+    conn = db.connect(paths.db_path(tmp_path))
+    db.init_db(conn)
+    db.write_status(
+        conn, state=Activity.AT_DESK, paused_reason=None, state_since_utc=time.time(),
+        reading=None, open_segment_start_utc=time.time(), pending=None,
+        camera_status=camera.CAMERA_OK, fps=1.0, paused=False, now=time.time(),
+    )
+    conn.close()
+
+    with InstanceLock(tmp_path, "tracker"):
+        rc = main(["--data-dir", str(tmp_path), "doctor"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "the running tracker is getting frames" in out
+    assert "tracker: running" in out
+
+
+def test_doctor_reports_a_running_tracker_that_cannot_get_frames(
+    tmp_path, monkeypatch, capsys
+):
+    _ready_install(tmp_path, monkeypatch)
+    conn = db.connect(paths.db_path(tmp_path))
+    db.init_db(conn)
+    db.write_status(
+        conn, state=None, paused_reason=None, state_since_utc=None, reading=None,
+        open_segment_start_utc=None, pending=None,
+        camera_status=camera.CAMERA_DISCONNECTED, fps=1.0, paused=False, now=time.time(),
+    )
+    conn.close()
+
+    with InstanceLock(tmp_path, "tracker"):
+        rc = main(["--data-dir", str(tmp_path), "doctor"])
+    assert rc == 1
+    assert "cannot open it" in capsys.readouterr().out
+
+
+# -- stop / status / pause ---------------------------------------------------
+
+
+def test_stop_with_nothing_running_says_so_and_succeeds(tmp_path, capsys):
+    assert main(["--data-dir", str(tmp_path), "stop"]) == 0
+    assert "not running" in capsys.readouterr().out
+
+
+def test_status_exits_3_when_nothing_is_running(tmp_path, capsys):
+    rc = main(["--data-dir", str(tmp_path), "status"])
+    out = capsys.readouterr().out
+    assert rc == 3
+    assert "not running" in out
+    assert "Today:" in out
+
+
+def test_status_describes_a_running_tracker(tmp_path, capsys):
+    conn = db.connect(paths.db_path(tmp_path))
+    db.init_db(conn)
+    now = time.time()
+    db.write_status(
+        conn, state=Activity.AT_DESK, paused_reason=None, state_since_utc=now - 600,
+        reading=Reading(Activity.AT_DESK, 0.9, "seated in the desk zone", "sitting",
+                        ("Desk",), (), 1, 0.0),
+        open_segment_start_utc=now - 600, pending=None,
+        camera_status=camera.CAMERA_OK, fps=1.0, paused=False, now=now,
+    )
+    conn.close()
+
+    with InstanceLock(tmp_path, "tracker"):
+        rc = main(["--data-dir", str(tmp_path), "status"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "At desk" in out
+    assert "seated in the desk zone" in out
+    assert "90% sure" in out
+
+
+def test_pause_with_nothing_running_queues_nothing(tmp_path, capsys):
+    """A queued pause would not be harmless: it would sit in the database and
+    fire the next time the tracker started."""
+    rc = main(["--data-dir", str(tmp_path), "pause"])
+    assert rc == 1
+    assert "not running" in capsys.readouterr().out
+    conn = db.connect(paths.db_path(tmp_path))
+    db.init_db(conn)
+    assert db.take_commands(conn, time.time()) == []
+    conn.close()
+
+
+def test_pause_reaches_a_running_tracker(tmp_path, capsys):
+    with InstanceLock(tmp_path, "tracker"):
+        assert main(["--data-dir", str(tmp_path), "pause"]) == 0
+    conn = db.connect(paths.db_path(tmp_path))
+    assert [r["command"] for r in db.take_commands(conn, time.time())] == ["pause"]
+    conn.close()
+
+
+def test_calibrate_refuses_while_deskwatch_runs_and_says_how_to_stop_it(tmp_path, capsys):
+    with InstanceLock(tmp_path, "supervisor"), InstanceLock(tmp_path, "tracker"):
+        rc = main(["--data-dir", str(tmp_path), "calibrate"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "deskwatch stop" in out
+
+
+def test_start_refuses_while_calibration_has_the_camera(tmp_path, monkeypatch, capsys):
+    _write_fake_models(tmp_path, monkeypatch)
+    with InstanceLock(tmp_path, "calibrate"), InstanceLock(tmp_path, "tracker"):
+        rc = main(["--data-dir", str(tmp_path), "start"])
+    assert rc == 1
+    assert "Calibration is open" in capsys.readouterr().out
+
+
+def test_version_flag(capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(["--version"])
+    assert exc.value.code == 0
+    assert "deskwatch" in capsys.readouterr().out
+
+
+# -- output that cannot crash ------------------------------------------------
+
+
+def test_a_character_the_console_cannot_show_does_not_crash_a_command(monkeypatch):
+    """Piped output on Windows uses the ANSI code page. Python's default is to
+    raise on a character it cannot encode -- a traceback from `doctor`."""
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="ascii"))
+    cli._tolerant_streams()
+    print("zones: none drawn \u2014 \u2713")  # em dash, check mark
+    sys.stdout.flush()
+    assert b"zones: none drawn" in raw.getvalue()
+
+
+def test_no_console_at_all_does_not_crash_a_command(monkeypatch):
+    """pythonw (a start-at-logon task) has no stdout or stderr: both are None,
+    and uvicorn dies on that while starting the dashboard."""
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    cli._tolerant_streams()
+    try:
+        assert sys.stdout is not None and sys.stderr is not None
+        print("goes nowhere, and that is fine")
+        print("neither does this", file=sys.stderr)
+    finally:
+        sys.stdout.close()
+        sys.stderr.close()

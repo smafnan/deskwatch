@@ -7,10 +7,17 @@ touch pixels, and they read them -- nothing here writes an image, ever.
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .activities import (
+    MOTION_STILL,
+    SLEEP_STILL_S,
+    SLEEPER_MEMORY_S,
+    WAKE_EPISODES,
+    WAKE_SUSTAINED_S,
+    WAKE_WINDOW_S,
     Activity,
     DetectedObject,
     Person,
@@ -20,7 +27,7 @@ from .activities import (
 )
 from .config import COVERED_CONFIRM_TICKS, DARK_CONFIRM_TICKS, Config, Zone
 from .fsm import Control, Observation
-from .posture import PostureResult
+from .posture import Posture, PostureResult
 
 #: Covered/dark are measured on this downscaled grayscale copy.
 STATS_SIZE = (160, 120)
@@ -136,13 +143,26 @@ class Observer:
         self.zones = config.zone_objects()
         self._covered_streak = 0
         self._dark_streak = 0
-        self._still_seconds = 0.0
+        self._reset_stillness()
+        #: Seconds of observation so far. Not wall time: it only advances when
+        #: we are fed a tick, which is what keeps this class a pure function of
+        #: its inputs.
+        self._clock = 0.0
+        self._last_lying_at: float | None = None
 
     def reset(self) -> None:
         """Called when the camera is released, so nothing survives a pause."""
         self._covered_streak = 0
         self._dark_streak = 0
+        self._reset_stillness()
+        self._last_lying_at = None
+
+    def _reset_stillness(self) -> None:
         self._still_seconds = 0.0
+        #: Length of the movement currently in progress, in seconds.
+        self._moving_run = 0.0
+        #: When each recent movement began (on self._clock).
+        self._episodes: deque[float] = deque()
 
     def observe(
         self,
@@ -187,7 +207,7 @@ class Observer:
             )
 
         if not people:
-            self._track_stillness(motion, dt)
+            self._track_stillness(motion, dt, lying=False)
             return Reading(
                 Activity.AWAY, 0.95, "nobody visible in frame", "-", (), (), 0, motion
             )
@@ -202,7 +222,9 @@ class Observer:
         # back to the whole frame only when no diff is available yet.
         person_motion = person_box_motion(diff, person) if diff is not None else None
         effective_motion = person_motion if person_motion is not None else motion
-        self._track_stillness(effective_motion, dt)
+        self._track_stillness(
+            effective_motion, dt, lying=posture.posture is Posture.LYING
+        )
 
         cx, cy = person.center
         zones = zones_containing(cx, cy, self.zones)
@@ -231,10 +253,37 @@ class Observer:
             motion=effective_motion,
         )
 
-    def _track_stillness(self, motion: float, dt: float) -> None:
-        from .activities import MOTION_STILL
+    def _track_stillness(self, motion: float, dt: float, lying: bool) -> None:
+        """Update how long the room's one story has been "still".
+
+        Falling asleep is strict: any movement before five still minutes are up
+        starts the count again. Staying asleep is lenient (see WAKE_* in
+        activities.py): a sleeper who shifts is still asleep, so the count is
+        held rather than zeroed, unless the movement is sustained or keeps
+        happening.
+        """
+        self._clock += dt
+        if lying:
+            self._last_lying_at = self._clock
 
         if motion < MOTION_STILL:
             self._still_seconds += dt
-        else:
-            self._still_seconds = 0.0
+            self._moving_run = 0.0
+            return
+
+        asleep = self._still_seconds >= SLEEP_STILL_S
+        sleeper_here = (
+            self._last_lying_at is not None
+            and self._clock - self._last_lying_at <= SLEEPER_MEMORY_S
+        )
+        if not (asleep and sleeper_here):
+            self._reset_stillness()
+            return
+
+        if self._moving_run == 0.0:
+            self._episodes.append(self._clock)
+        self._moving_run += dt
+        while self._episodes and self._clock - self._episodes[0] > WAKE_WINDOW_S:
+            self._episodes.popleft()
+        if self._moving_run > WAKE_SUSTAINED_S or len(self._episodes) >= WAKE_EPISODES:
+            self._reset_stillness()

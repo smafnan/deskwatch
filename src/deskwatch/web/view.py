@@ -14,6 +14,7 @@ from ..activities import ACTIVITY_LABELS, HIGH_CONFIDENCE_ACTIVITIES, Activity
 from ..config import NO_DATA_GAP_S
 from ..rollups import (
     NO_DATA,
+    DayRollup,
     format_clock,
     format_duration,
     local_day_bounds,
@@ -171,22 +172,34 @@ def _open_and_pending(conn: sqlite3.Connection, now: float) -> list[dict[str, An
     return out
 
 
-def day_view(
-    conn: sqlite3.Connection, day: date, now: float | None = None
-) -> dict[str, Any]:
-    now = now or time.time()
-    start, end = local_day_bounds(day)
+def _day_rollup(
+    conn: sqlite3.Connection, day: date, mapping: dict[str, str], now: float
+) -> DayRollup:
+    """One day, including what the tracker is still holding in memory.
 
+    Every page that totals a day goes through here, so Today and History can
+    never disagree about the same day: the open segment is not in the segments
+    table yet, and a total that skipped it would run behind by however long you
+    have been doing the current thing.
+    """
+    start, end = local_day_bounds(day)
     rows = [dict(r) for r in db.segments_between(conn, start, end)]
     rows += [
         s
         for s in _open_and_pending(conn, now)
         if s["end_utc"] > start and s["start_utc"] < end
     ]
-
     beats = db.heartbeats_between(conn, start, end)
+    return rollup_day(day, rows, beats, mapping, now=now)
+
+
+def day_view(
+    conn: sqlite3.Connection, day: date, now: float | None = None
+) -> dict[str, Any]:
+    now = now or time.time()
+    start, end = local_day_bounds(day)
     mapping = db.activity_map(conn)
-    roll = rollup_day(day, rows, beats, mapping, now=now)
+    roll = _day_rollup(conn, day, mapping, now)
     span = roll.end_utc - roll.start_utc
 
     bars: list[Bar] = []
@@ -246,7 +259,7 @@ def day_view(
         [s for s in listed if s["shaky"]], key=lambda s: s["confidence"]
     )
 
-    corrected, total = db.correction_rate(conn, start)
+    corrected, total = db.correction_rate(conn, start, end)
 
     return {
         "day": day,
@@ -300,10 +313,7 @@ def week_table(
     out = []
     for i in range(6, -1, -1):
         day = end_day - timedelta(days=i)
-        start, end = local_day_bounds(day)
-        rows = [dict(r) for r in db.segments_between(conn, start, end)]
-        beats = db.heartbeats_between(conn, start, end)
-        roll = rollup_day(day, rows, beats, mapping, now=now)
+        roll = _day_rollup(conn, day, mapping, now)
         out.append(
             {
                 "day": day,

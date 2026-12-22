@@ -26,7 +26,7 @@ def fake_frame():
 @pytest.fixture()
 def ctx(tmp_path, monkeypatch):
     # _snapshot would open a real camera; hand back a synthetic frame instead.
-    monkeypatch.setattr(calibrate, "_snapshot", lambda index: fake_frame())
+    monkeypatch.setattr(calibrate, "_snapshot", lambda index, config: fake_frame())
     config = Config()
     state: dict = {"done": False}
     shutdown = threading.Event()
@@ -104,3 +104,26 @@ def test_a_foreign_host_is_refused(ctx):
     client, _, _, _ = ctx
     r = client.get("/", headers={"Host": "rebind.evil.example"})
     assert r.status_code == 400
+
+
+def test_the_snapshot_is_taken_at_the_trackers_capture_size(monkeypatch):
+    """Zones are fractions of the frame. Many webcams crop differently at
+    different resolutions, so a zone drawn on one mode and tracked on another
+    lands in the wrong place."""
+    seen = {}
+
+    class RecordingCamera:
+        def __init__(self, index, max_width, max_height):
+            seen.update(index=index, width=max_width, height=max_height)
+
+        def open(self):
+            return False
+
+        def release(self):
+            seen["released"] = True
+
+    monkeypatch.setattr(calibrate.cam, "Camera", RecordingCamera)
+    config = Config(max_capture_width=640, max_capture_height=480)
+
+    assert calibrate._snapshot(2, config) is None
+    assert seen == {"index": 2, "width": 640, "height": 480, "released": True}

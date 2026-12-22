@@ -15,6 +15,18 @@ log = logging.getLogger(__name__)
 COMBO = "<ctrl>+<alt>+p"
 
 
+class NullHotkey:
+    """Stands in when the hotkey is switched off (`hotkey_enabled: false`)."""
+
+    active = False
+
+    def start(self) -> None:
+        log.info("hotkey disabled in config")
+
+    def stop(self) -> None:
+        pass
+
+
 class HotkeyListener:
     def __init__(self, on_toggle: Callable[[], None]) -> None:
         self.on_toggle = on_toggle

@@ -1,8 +1,18 @@
 """Single-instance guard.
 
-Two trackers would fight over the camera, so a second one exits quietly. The
-lock file carries the PID: a stale lock left by a crash is detected and taken
-over rather than blocking the restart forever.
+Two trackers would fight over the camera, so a second one exits quietly.
+
+The lock is a real operating-system file lock, held for as long as the process
+lives and released by the kernel the moment it dies -- however it dies. That is
+the whole point: a pid written into a file proves nothing after a crash or a
+power cut, because the pid is still on disk and the OS is free to hand the same
+number to an unrelated program. A pid-file lock then reports "already running"
+for something that is not DeskWatch at all (and DeskWatch silently never
+starts), and anything that acts on that pid acts on a stranger. A held lock
+cannot be stale, and while it is held its pid cannot have been reused.
+
+The pid is still written into the file, as information: it is how `status`
+names the process and how `stop` knows what to wait for.
 """
 
 from __future__ import annotations
@@ -11,14 +21,20 @@ import atexit
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+#: The byte that is locked. It sits far past the pid text on purpose: Windows
+#: file locks are mandatory, so locking the bytes that hold the pid would stop
+#: every other process from reading it.
+_LOCK_OFFSET = 1 << 30
+
 
 class AlreadyRunning(RuntimeError):
     def __init__(self, name: str, pid: int) -> None:
-        super().__init__(f"DeskWatch {name} already running (pid {pid})")
+        super().__init__(f"DeskWatch {name} already running (pid {pid or 'unknown'})")
         self.name = name
         self.pid = pid
 
@@ -55,9 +71,9 @@ def _pid_alive_windows(pid: int) -> bool:
     # per-thread copy of GetLastError, which is only refreshed after a call
     # through a handle created with this flag. Without it the access-denied
     # branch below would read a stale 0 and always miss -- a live but
-    # unopenable (e.g. elevated) tracker would look dead and get a second
-    # instance started on top of it. argtypes/restype keep the HANDLE full-width
-    # on 64-bit Windows instead of ctypes' default 32-bit c_int.
+    # unopenable (e.g. elevated) process would look dead. argtypes/restype keep
+    # the HANDLE full-width on 64-bit Windows instead of ctypes' default 32-bit
+    # c_int.
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -79,49 +95,140 @@ def _pid_alive_windows(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def wait_for_exit(pid: int, timeout: float) -> bool:
+    """Wait for a process to go away. True if it did."""
+    deadline = time.time() + timeout
+    while _pid_alive(pid):
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+# -- the OS lock ------------------------------------------------------------
+
+
+def _try_lock(fd: int) -> bool:
+    """Take the exclusive lock on `fd` without waiting. False if someone has it."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, _LOCK_OFFSET, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        log.debug("unlock failed", exc_info=True)
+
+
+def lock_path(data_dir: Path, name: str) -> Path:
+    return data_dir / f"{name}.lock"
+
+
+def _read_pid(path: Path) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8").strip() or 0)
+    except (ValueError, OSError):
+        return 0
+
+
+def lock_holder(data_dir: Path, name: str) -> int | None:
+    """The pid of the process holding the `name` lock, or None if nobody does.
+
+    Asks the OS, never the pid in the file: a lock file left behind by a dead
+    process is not a lock. Takes nothing and changes nothing, so `status`,
+    `stop` and `doctor` can ask "is it running?" without disturbing the answer.
+    """
+    path = lock_path(data_dir, name)
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return None
+    try:
+        if _try_lock(fd):
+            _unlock(fd)
+            return None
+    finally:
+        os.close(fd)
+
+    # Held. The holder writes its pid right after taking the lock, so an empty
+    # file here means we looked in that instant; look again.
+    for _ in range(10):
+        pid = _read_pid(path)
+        if pid > 0:
+            return pid
+        time.sleep(0.05)
+    return None
+
+
+def wait_for_release(data_dir: Path, name: str, timeout: float) -> bool:
+    """Wait until nobody holds the `name` lock. True if it was released."""
+    deadline = time.time() + timeout
+    while lock_holder(data_dir, name) is not None:
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+    return True
+
+
 class InstanceLock:
     def __init__(self, data_dir: Path, name: str) -> None:
-        self.path = data_dir / f"{name}.lock"
+        self.path = lock_path(data_dir, name)
         self.name = name
-        self._held = False
+        self._fd: int | None = None
+
+    @property
+    def held(self) -> bool:
+        return self._fd is not None
 
     def acquire(self) -> None:
-        # O_EXCL makes creation atomic: two processes racing to start can never
-        # both believe they hold the lock. One attempt to clear a stale file,
-        # then one retry; if the file reappears, someone else won the race.
-        pid = 0
-        for attempt in (1, 2):
-            try:
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-            except FileExistsError:
-                try:
-                    pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
-                except (ValueError, OSError):
-                    pid = 0
-                if pid and pid != os.getpid() and _pid_alive(pid):
-                    raise AlreadyRunning(self.name, pid) from None
-                if attempt == 2:
-                    raise AlreadyRunning(self.name, pid) from None
-                log.info("removing stale %s lock (pid %s)", self.name, pid or "?")
-                self.path.unlink(missing_ok=True)
-                continue
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(str(os.getpid()))
-            self._held = True
-            atexit.register(self.release)
-            return
+        # Opening never fails because of a previous holder: the file is not the
+        # lock, the OS lock on it is. Whatever the file says -- a dead pid, a
+        # live pid, garbage -- only a process that still holds the lock counts.
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        if not _try_lock(fd):
+            os.close(fd)
+            raise AlreadyRunning(self.name, _read_pid(self.path))
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, str(os.getpid()).encode("ascii"))
+        self._fd = fd
+        atexit.register(self.release)
 
     def release(self) -> None:
-        if not self._held:
+        if self._fd is None:
             return
-        self._held = False
+        fd, self._fd = self._fd, None
         try:
-            if self.path.exists():
-                pid = int(self.path.read_text(encoding="utf-8").strip() or 0)
-                if pid == os.getpid():
-                    self.path.unlink(missing_ok=True)
-        except (ValueError, OSError):
-            pass
+            # An empty file is the honest state of an unheld lock. The file
+            # itself stays: deleting a lock file races with whoever is opening
+            # it next, and two processes can end up each locking a different
+            # file of the same name.
+            os.ftruncate(fd, 0)
+            _unlock(fd)
+        except OSError:
+            log.debug("lock release failed", exc_info=True)
+        finally:
+            os.close(fd)
 
     def __enter__(self) -> InstanceLock:
         self.acquire()

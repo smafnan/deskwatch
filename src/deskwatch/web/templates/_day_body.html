@@ -1,6 +1,9 @@
-{# The whole day. Re-rendered after any correction, and polled while it is today. #}
+{# The whole day. Re-rendered after any correction, and polled while it is today.
+   The poll holds off while a "Not right?" menu is open: replacing the page
+   under someone who is half-way through correcting it would close the menu
+   they are choosing from. #}
 <div id="day-body"
-     {% if is_today %}hx-get="/partials/day/{{ day }}" hx-trigger="every 30s" hx-swap="outerHTML"{% endif %}>
+     {% if is_today %}hx-get="/partials/day/{{ day }}" hx-trigger="every 30s [!document.querySelector('#day-body details[open]')]" hx-swap="outerHTML"{% endif %}>
 
   <div class="panel">
     <h2>How the day went</h2>
@@ -44,7 +47,7 @@
       One click fixes it, and your answer is final.
     </p>
     {% for s in uncertain[:8] %}
-    {% with seg = s %}{% include "_segment_row.html" %}{% endwith %}
+    {% with seg = s, row_prefix = 'check' %}{% include "_segment_row.html" %}{% endwith %}
     {% endfor %}
   </div>
   {% endif %}
@@ -88,7 +91,7 @@
       Everything, in order
       {% if total %}
       <span class="muted small" style="text-transform:none; letter-spacing:0">
-        &mdash; you corrected {{ corrected }} of {{ total }} segments today
+        &mdash; you corrected {{ corrected }} of {{ total }} segments {{ 'today' if is_today else 'that day' }}
       </span>
       {% endif %}
     </h2>

@@ -80,9 +80,13 @@ models, verifies):
 
 ```bash
 git clone <this repo> && cd deskwatch
-./install.sh                      # macOS / Linux    (--autostart to start at login)
+./install.sh                      # macOS / Linux
 # Windows:  powershell -ExecutionPolicy Bypass -File install.ps1
 ```
+
+Add `--calibrate --autostart` (Windows: `-Calibrate -Autostart`) and it also opens
+calibration for you to draw your zones, then sets DeskWatch to start at login and
+starts it straight away. With both flags there is nothing left to do by hand.
 
 <details><summary>Or the manual steps</summary>
 
@@ -97,7 +101,7 @@ uv run deskwatch setup           # NETWORK — downloads the two AI models (~12 
 ```
 </details>
 
-Then, once:
+Then, once (skip whatever the installer flags already did):
 
 ```bash
 uv run deskwatch calibrate        # No network. Pick a camera, draw your zones.
@@ -106,6 +110,10 @@ uv run deskwatch doctor           # Check the install any time something seems o
 ```
 
 Then open **http://127.0.0.1:8752**.
+
+`doctor` really opens the camera and waits for a frame (use `--no-camera` to skip
+that), so "camera: opens" means it does. While DeskWatch is running it asks the
+tracker instead of fighting it for the device.
 
 **Camera permission**, the first time:
 
@@ -125,6 +133,13 @@ uv run deskwatch calibrate
 
 You'll see a snapshot of your room in the browser. Click points around an area, name it,
 say what it is, and add it. Draw as many as you like.
+
+Calibration needs the camera to itself. If DeskWatch is already running, stop it first
+and start it again afterwards:
+
+```bash
+uv run deskwatch stop && uv run deskwatch calibrate && uv run deskwatch start
+```
 
 **Zones are what make activity detection honest.** "Lying down **in the bed zone**" is a
 fact. "Asleep" with no bed zone would be a guess — so DeskWatch won't make it.
@@ -152,14 +167,30 @@ sees your head and shoulders; DeskWatch handles that, but it can't see your bed 
 
 ```bash
 uv run deskwatch start       # tracker + dashboard
+uv run deskwatch status      # is it running, what does it see, how is today going
+uv run deskwatch stop        # stop it cleanly, from any terminal
 uv run deskwatch pause       # release the camera (for a video call)
 uv run deskwatch resume
 uv run deskwatch spike       # print what the camera sees, once a second — great for debugging
 uv run deskwatch demo-data   # seed a fake day so you can see the dashboard immediately
 ```
 
+`status` exits 0 when DeskWatch is tracking and 3 when it is not, so it works in scripts.
+`stop` asks rather than kills: the segment in progress is written before anything exits,
+and it works the same whether DeskWatch was started in a terminal or at login.
+
+To keep everything somewhere other than the default data directory, put `--data-dir`
+*before* the command (`uv run deskwatch --data-dir D:\dw start`), or set
+`DESKWATCH_DATA_DIR`.
+
 **Ctrl+Alt+P** pauses and resumes from anywhere (needs Accessibility permission; if it's
-not granted, the dashboard button does the same job).
+not granted, the dashboard button does the same job). If you would rather DeskWatch did
+not hook the keyboard at all, set `"hotkey_enabled": false` in `config.json` in the data
+directory.
+
+**A pause is yours.** If the tracker crashes and is restarted while you have it paused, it
+comes back paused — it never switches the camera back on behind your back. (Stopping and
+starting DeskWatch yourself, or starting the computer the next day, begins unpaused.)
 
 **Covering the lens** is the other pause. DeskWatch sees the covered lens and records
 `Paused` — never `Away`. Uncover it and it resumes in about three seconds.
@@ -199,10 +230,16 @@ history instantly**. Decide gaming is fine now? One click, and every past day up
 
 # Windows (Scheduled Task, run from PowerShell)
 powershell -ExecutionPolicy Bypass -File scripts\install_agent.ps1
+powershell -ExecutionPolicy Bypass -File scripts\uninstall_agent.ps1
 ```
 
-All three launch with `uv run --no-sync`, so starting at login never touches the
-network.
+None of them resolves or installs anything when it launches (`uv run --no-sync` on macOS
+and Linux, the project's own `pythonw` on Windows), so starting at login never touches
+the network. On Windows it runs without a console window; `uv run deskwatch status` tells
+you what it is doing.
+
+`uv run deskwatch stop` stops it until the next login on all three — the agent restarts
+DeskWatch if it crashes, not if you stopped it on purpose.
 
 ---
 
@@ -251,6 +288,10 @@ Once a second, every second:
 5. **Zones**: which of your polygons is the person standing in?
 6. **The rules** fuse it: `bed zone + lying + still 5 min → sleeping`. Every rule is one
    readable line, which is why the system can always tell you why.
+   Falling asleep takes five *unbroken* still minutes. Staying asleep is judged more
+   kindly, because sleeping people move: rolling over does not end the night. Only
+   movement that looks like being awake does — more than 15 seconds of it in one go, or
+   four separate movements within five minutes.
 7. **The state machine** turns noisy per-second guesses into clean segments.
 
 ### The state machine
@@ -291,7 +332,12 @@ be tested exhaustively without a camera.
 - Times are stored as UTC and converted to local only when drawn. A day is a *local*
   calendar day; midnight-crossing segments are split; a DST day really is 23 or 25 hours
   long in the totals.
-- A single-instance lock stops two trackers fighting over the camera.
+- A single-instance lock stops two trackers fighting over the camera. It is a real
+  operating-system file lock, released by the kernel when the process dies — so a crash or
+  a power cut can never leave DeskWatch believing it is "already running", which is what a
+  pid file does as soon as the OS reuses the number.
+- If the supervisor itself is killed, the next `start` finds the tracker and dashboard it
+  left behind and stops them first, and `stop` always leaves nothing running.
 
 ### CPU
 
@@ -306,16 +352,18 @@ which take ~120 ms per second.
 uv run pytest
 ```
 
-**150 tests, none of which need a camera or the YOLO models.** They cover the state
+**267 tests, none of which need a camera or the YOLO models.** They cover the state
 machine (flicker, backdating, minimum segments, both pause kinds, deterministic replay),
 posture geometry (including the head-and-shoulders webcam case, which was found by running
 against a real camera and finding it broke), the activity rules (every one of them,
 including that a phone *on the desk* is not a phone *in your hand*), stillness measured on
-the sleeper's own pixels (so a flickering TV across the room cannot mask sleep), rollups
-(DST days, midnight, tracker-off gaps, recolour-on-remap), crash recovery, the hotkey
-firing from a foreign thread, the entire web dashboard over HTTP (every route, the
-cross-origin request guard, deletion clipping midnight-crossing segments), and the privacy
-guarantee. CI runs the suite on macOS, Linux, and Windows.
+the sleeper's own pixels (so a flickering TV across the room cannot mask sleep, and a
+sleeper who rolls over is still asleep), rollups (DST days, midnight, tracker-off gaps,
+recolour-on-remap), crash recovery, the hotkey firing from a foreign thread, the entire
+web dashboard over HTTP (every route, the cross-origin request guard, deletion clipping
+midnight-crossing segments), the process lifecycle with real processes (the lock surviving
+a hard kill, `start` and `stop` across processes, a child that will not stop), and the
+privacy guarantee. CI runs the suite on macOS, Linux, and Windows.
 
 ---
 

@@ -157,6 +157,22 @@ MOTION_STILL = 0.015
 #: How long you must lie still in bed before "in bed" becomes "asleep".
 SLEEP_STILL_S = 300
 
+# Staying asleep is judged more leniently than falling asleep. Sleeping people
+# move: they roll over, pull the blanket up, twitch. If any one of those ended
+# "sleeping", every shift would cost a five-minute "in bed (awake)" segment and
+# a night would be recorded as dozens of awakenings. So once you are asleep,
+# only movement that looks like being awake counts as waking up:
+#: ...one stretch of movement longer than this (a roll-over is shorter),
+WAKE_SUSTAINED_S = 15
+#: ...or this many separate movements
+WAKE_EPISODES = 4
+#: ...within this long (reading, scrolling, tossing: little and often).
+WAKE_WINDOW_S = 300
+#: The leniency is for the sleeper's own movement. It applies only while a
+#: lying person was seen this recently; movement in a room with nobody lying
+#: in it (someone walking in) is never mistaken for a sleeper stirring.
+SLEEPER_MEMORY_S = 30
+
 
 @dataclass(frozen=True)
 class DetectedObject:

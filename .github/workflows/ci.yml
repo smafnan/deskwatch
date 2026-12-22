@@ -32,6 +32,12 @@ jobs:
           uv pip install -e . --no-deps
           uv pip install pytest httpx ruff "numpy>=1.26" opencv-python-headless "fastapi>=0.115" jinja2 "python-multipart>=0.0.9" tzdata
 
+      # pyproject.toml and uv.lock must agree. They drifted once already (a
+      # dependency change that never reached the lock), and nothing here noticed
+      # because this job installs its own short list instead of the lockfile.
+      - name: Lockfile is up to date
+        run: uv lock --check
+
       - name: Lint
         run: uv run --no-sync ruff check src tests
 

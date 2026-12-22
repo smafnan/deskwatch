@@ -8,16 +8,19 @@ For anyone comfortable opening a terminal. This is the supported, tested path.
 
 ```bash
 # macOS / Linux
-./install.sh                 # install + verify
-./install.sh --autostart     # also start at login
+./install.sh                            # install + verify
+./install.sh --calibrate --autostart    # also draw your zones, then start at login (and now)
 
 # Windows (PowerShell)
 powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1 -Calibrate -Autostart
 ```
 
 The installer ensures `uv` is present, runs `uv sync`, downloads the
 SHA256-pinned models, and runs `deskwatch doctor` to confirm the install is
-sound. It is idempotent — safe to re-run. After it finishes:
+sound. It is idempotent — safe to re-run. Calibration always runs before the
+start-at-login step, because that step starts tracking immediately and
+calibration needs the camera to itself. After a plain install:
 
 ```bash
 uv run deskwatch calibrate      # draw your zones, once
@@ -26,7 +29,8 @@ uv run deskwatch start --open   # run it and open the dashboard
 
 `deskwatch doctor` is the health check to reach for any time something seems
 off — it verifies the data directory, the model hashes, your zones, the camera,
-and whether the tracker is currently running.
+and whether the tracker is currently running. `deskwatch status` says what it is
+doing right now, and `deskwatch stop` stops it (needed before re-calibrating).
 
 ## Path B — standalone app (experimental)
 

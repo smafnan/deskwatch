@@ -12,6 +12,7 @@ import csv
 import io
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
@@ -210,8 +211,11 @@ def create_app(data_dir: Path, config: Config) -> FastAPI:
         c = conn()
         try:
             n = db.delete_range(c, start, end)
+            # Quoted: a Location header is a URL, and raw spaces and
+            # parentheses in one are only tolerated, not valid.
+            message = quote(f"Deleted {n} segment(s) from {d}")
             return RedirectResponse(
-                f"/settings?message=Deleted {n} segment(s) from {d}", status_code=303
+                f"/settings?message={message}", status_code=303
             )
         finally:
             c.close()
@@ -277,4 +281,9 @@ def run(data_dir: Path, config: Config) -> None:
         host=config.web_host,
         port=config.web_port,
         log_level="warning",
+        # None: do not let uvicorn install its own handlers. Its records then
+        # reach ours (logging_setup) and land in web.log, instead of going only
+        # to a stderr that nobody is reading -- or that does not exist at all
+        # when DeskWatch is started without a console.
+        log_config=None,
     )

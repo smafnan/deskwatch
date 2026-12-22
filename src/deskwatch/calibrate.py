@@ -92,8 +92,12 @@ def _js_json(obj) -> str:
     )
 
 
-def _snapshot(index: int):
-    c = cam.Camera(index)
+def _snapshot(index: int, config: Config):
+    # The same capture size the tracker will use. Zones are stored as fractions
+    # of the frame, so they only mean the same thing later if the frame they
+    # were drawn on has the same field of view -- and many webcams crop
+    # differently at different resolutions.
+    c = cam.Camera(index, config.max_capture_width, config.max_capture_height)
     try:
         if not c.open():
             return None
@@ -155,7 +159,7 @@ exist only in memory and are never saved.</p>
 
     @app.get("/zones/{index}", response_class=HTMLResponse)
     def draw_zones(index: int) -> str:
-        frame = _snapshot(index)
+        frame = _snapshot(index, config)
         if frame is None:
             return '<p>Could not read from that camera. <a href="/">Go back</a></p>'
         uri = _jpeg_data_uri(frame)
@@ -339,7 +343,7 @@ def run(data_dir_override: str | None = None) -> int:
     print("Probing cameras 0-5 ...")
     candidates: dict[int, str] = {}
     for index in range(6):
-        frame = _snapshot(index)
+        frame = _snapshot(index, config)
         if frame is not None:
             candidates[index] = _jpeg_data_uri(frame)
             print(f"  camera {index}: ok")

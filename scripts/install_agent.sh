@@ -61,10 +61,16 @@ cat > "$PLIST" <<PLIST_EOF
   <key>RunAtLoad</key>
   <true/>
 
-  <!-- Restart if it ever exits. The supervisor already restarts its children;
-       this covers the supervisor itself being killed. -->
+  <!-- Restart if it ever crashes or is killed. The supervisor already restarts
+       its children; this covers the supervisor itself. SuccessfulExit=false
+       means a clean exit is left alone: without it, "deskwatch stop" would be
+       undone by launchd thirty seconds later, and there would be no way to
+       free the camera for "deskwatch calibrate" short of uninstalling. -->
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>30</integer>
 
@@ -89,4 +95,5 @@ echo "The first launch will ask for camera access. If you do not see a prompt, g
 echo "manually: System Settings -> Privacy & Security -> Camera."
 echo "For the Ctrl+Alt+P hotkey, also grant Accessibility to the same process."
 echo
+echo "Stop it for now with: uv run deskwatch stop   (it starts again at next login)"
 echo "Remove with: ./scripts/uninstall_agent.sh"

@@ -317,3 +317,98 @@ def test_stylesheet_ships_a_light_theme():
     ).read_text()
     assert "prefers-color-scheme: light" in css
     assert "color-scheme: light dark" in css
+
+
+# --------------------------------------------------------------------------
+# Today and History must agree; a past day must describe itself
+# --------------------------------------------------------------------------
+
+
+def test_history_counts_the_segment_still_in_progress(conn):
+    """Regression: History read only stored segments, so today's row ran behind
+    the Today page by however long the current activity had been going."""
+    import time
+
+    from deskwatch.web import view
+
+    now = time.time()
+    started = max(DAY_START + 1, now - 2 * 3600)
+    ts = started
+    while ts <= now:
+        db.write_heartbeat(conn, ts, 1.0, 0, 1.0)
+        ts += 60
+    db.write_status(
+        conn, state=Activity.EXERCISING, paused_reason=None, state_since_utc=started,
+        reading=None, open_segment_start_utc=started, pending=None,
+        camera_status="ok", fps=1.0, paused=False, now=now,
+    )
+
+    today_row = view.week_table(conn, TODAY, now=now)[-1]
+    day = view.day_view(conn, TODAY, now=now)
+    productive = next(b for b in day["buckets"] if b["name"] == "productive")
+
+    assert productive["seconds"] > 0, "the open segment is on the Today page"
+    assert today_row["productive"] == productive["human"]
+    assert "Exercising" in today_row["top"]
+
+
+def test_a_past_day_does_not_call_itself_today(client, conn):
+    yesterday = TODAY - dt.timedelta(days=1)
+    start, _ = local_day_bounds(yesterday)
+    for ts in range(int(start + 3540), int(start + 4320), 60):
+        db.write_heartbeat(conn, float(ts), 1.0, 0, 1.0)
+    db.insert_segment(conn, Segment(start + 3600, start + 4200, Activity.AT_DESK))
+
+    body = client.get(f"/day/{yesterday:%Y-%m-%d}").text
+    assert "segments that day" in body
+    assert "segments today" not in body
+
+
+def test_deleting_a_day_redirects_to_a_valid_url(client, conn):
+    seed_segment(conn)
+    r = client.post(
+        "/delete-day",
+        data={"day_str": f"{TODAY:%Y-%m-%d}", "confirm": "delete"},
+        follow_redirects=False,
+    )
+    location = r.headers["location"]
+    assert r.status_code == 303
+    assert " " not in location and "(" not in location
+    assert client.get(location).status_code == 200
+
+
+def test_the_dashboard_says_how_to_stop_before_calibrating(client):
+    """It used to say "stop the tracker" when there was no command to do it."""
+    assert "deskwatch stop" in client.get("/partials/live").text
+    assert "deskwatch stop" in client.get("/settings").text
+
+
+def test_a_segment_listed_twice_does_not_repeat_an_element_id(client, conn):
+    """A low-confidence segment appears under "Check these" and again in the
+    full list. Both rows used to carry the same id."""
+    import re
+
+    sid = seed_segment(conn)  # confidence 0.5, so it is in both lists
+    body = client.get(f"/day/{TODAY:%Y-%m-%d}").text
+    ids = re.findall(r'id="([^"]+)"', body)
+    assert f"segment-{sid}" in ids and f"check-{sid}" in ids
+    assert len(ids) == len(set(ids)), "duplicate ids: " + str(
+        sorted({i for i in ids if ids.count(i) > 1})
+    )
+
+
+def test_a_row_has_one_correction_form_whose_button_names_the_activity(client, conn):
+    """One form per row, not one per choice: the page is re-sent every 30 s.
+    The pressed button carries the activity (checked in a real browser too)."""
+    sid = seed_segment(conn)
+    body = client.get(f"/partials/day/{TODAY:%Y-%m-%d}").text
+    row = body.split(f'id="segment-{sid}"')[1].split('class="session"')[0]
+    assert row.count("<form") == 1
+    assert 'name="activity" value="cooking"' in row
+    # ...and never offers the activity the segment already has.
+    assert 'value="watching_tv"' not in row
+
+
+def test_the_page_stops_polling_while_a_correction_menu_is_open(client):
+    body = client.get(f"/day/{TODAY:%Y-%m-%d}").text
+    assert "every 30s [!document.querySelector('#day-body details[open]')]" in body
