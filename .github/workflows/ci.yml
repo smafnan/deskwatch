@@ -30,7 +30,8 @@ jobs:
           # some runners, so a plain `uv venv` errors with "already exists".
           uv venv --clear --python 3.12
           uv pip install -e . --no-deps
-          uv pip install pytest httpx ruff "numpy>=1.26" opencv-python-headless "fastapi>=0.115" jinja2 "python-multipart>=0.0.9" tzdata
+          # uvicorn: one test sends a reading over a real loopback connection.
+          uv pip install pytest httpx ruff "numpy>=1.26" opencv-python-headless "fastapi>=0.115" "uvicorn>=0.30" jinja2 "python-multipart>=0.0.9" tzdata
 
       # pyproject.toml and uv.lock must agree. They drifted once already (a
       # dependency change that never reached the lock), and nothing here noticed
