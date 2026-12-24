@@ -16,6 +16,7 @@ import pytest
 
 from deskwatch import supervisor
 from deskwatch.cli import build_parser, main
+from deskwatch.detector import OBJECT_WEIGHTS, POSE_WEIGHTS
 from deskwatch.singleton import lock_holder
 
 # -- what children are told ------------------------------------------------
@@ -144,8 +145,8 @@ def test_deskwatch_stop_ends_a_running_supervisor(tmp_path):
     crash and are restarted -- which is fine: this is about the supervisor
     noticing the stop request, shutting down, and releasing its lock.
     """
-    (tmp_path / "yolo11n-pose.pt").write_bytes(b"not a model")
-    (tmp_path / "yolo11n.pt").write_bytes(b"not a model")
+    (tmp_path / POSE_WEIGHTS).write_bytes(b"not a model")
+    (tmp_path / OBJECT_WEIGHTS).write_bytes(b"not a model")
     # A port nothing else is using, in case a real DeskWatch runs on this machine.
     (tmp_path / "config.json").write_text('{"web_port": 48752, "camera_index": 99}')
 

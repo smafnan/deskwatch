@@ -49,8 +49,16 @@ class Config:
     zones: list[dict] = field(default_factory=list)
 
     # Detection
-    pose_weights: str = "yolo11n-pose.pt"
-    object_weights: str = "yolo11n.pt"
+    pose_weights: str = "yolo26n-pose.pt"
+    object_weights: str = "yolo26n.pt"
+    #: Face and hand models for the Live page's finer detail. Both optional:
+    #: a missing file just means that detail is not shown.
+    face_model: str = "face_landmarker.task"
+    hand_model: str = "gesture_recognizer.task"
+    #: What runs the two YOLO models. "auto" uses OpenVINO on the AI chip
+    #: (NPU) if there is one, else the graphics chip, else the processor.
+    #: "npu", "gpu" and "cpu" pick one; "off" is plain PyTorch, as before.
+    accelerator: str = "auto"
     person_confidence: float = 0.5
     object_confidence: float = 0.35
     max_capture_width: int = 1280
@@ -71,17 +79,22 @@ class Config:
     # Live: how often the tracker looks between its once-a-second records.
     #: False switches the fast look off entirely: once a second, as before.
     live_enabled: bool = True
-    #: Looks per second while someone has the Live page open.
-    live_fps: float = 12.0
+    #: Looks per second while someone has the Live page open. A webcam gives
+    #: thirty pictures a second; asking for more changes nothing.
+    live_fps: float = 30.0
     #: Looks per second with nobody watching the page. Enough to time a glance
-    #: to a fraction of a second; less than half the processor of the above.
-    live_fps_background: float = 5.0
+    #: to a fraction of a second, for a fraction of the processor.
+    live_fps_background: float = 8.0
     #: Looks per second when the room is empty.
     live_fps_empty: float = 2.0
     #: The size of picture the pose model is shown on those in-between looks.
     #: The once-a-second record still uses the model's full size.
     live_imgsz: int = 384
-
+    #: Read the eyes, blinks and mouth with the face model on each look.
+    live_face: bool = True
+    #: Look for hands and hand gestures, this many times a second.
+    live_hands: bool = True
+    live_hands_fps: float = 6.0
     @property
     def is_calibrated(self) -> bool:
         return any(len(z.get("polygon", [])) >= 3 for z in self.zones)

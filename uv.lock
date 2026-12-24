@@ -6,6 +6,9 @@ resolution-markers = [
     "sys_platform != 'win32'",
 ]
 
+[manifest]
+excludes = ["openvino-telemetry"]
+
 [[package]]
 name = "annotated-doc"
 version = "0.0.4"
@@ -198,6 +201,7 @@ dependencies = [
     { name = "jinja2" },
     { name = "numpy" },
     { name = "opencv-python" },
+    { name = "openvino", marker = "platform_machine == 'arm64' or sys_platform != 'darwin'" },
     { name = "pynput" },
     { name = "python-multipart" },
     { name = "torch" },
@@ -219,6 +223,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "opencv-python", specifier = ">=4.10" },
+    { name = "openvino", marker = "platform_machine == 'arm64' or sys_platform != 'darwin'", specifier = ">=2026.0" },
     { name = "pynput", specifier = ">=1.7" },
     { name = "python-multipart", specifier = ">=0.0.9" },
     { name = "torch", specifier = ">=2.2" },
@@ -645,6 +650,20 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/cf/4c/c73f828fdbcd37eaf21d08fa852544a3ca7c2dbb3ea76873d64f2ea413d1/opencv_python-5.0.0.93-cp37-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c8de2dec111122a02e8beb28e16c31904992dfd6186560b142a92c71403c1039", size = 73783032, upload-time = "2026-07-02T06:55:03.415Z" },
     { url = "https://files.pythonhosted.org/packages/e2/4b/edaf83b996ca5a1a3d8ccad485706b9c6d4742b13b9c4586bf1c1e7d9423/opencv_python-5.0.0.93-cp37-abi3-win32.whl", hash = "sha256:4b4b1a34c79bf8d3738e3cfe9a9e67b51a79663f6b692cbdad8c31f570da4157", size = 35564734, upload-time = "2026-07-02T05:49:57.704Z" },
     { url = "https://files.pythonhosted.org/packages/21/f0/9fa6e85cb10c8eb36a0222d27e50fe381b86ce49a55446bf39f491727564/opencv_python-5.0.0.93-cp37-abi3-win_amd64.whl", hash = "sha256:f90ba04b8f73bc5c3814037699739f0156f597338a98f05956c684e7c3ca10d2", size = 44000345, upload-time = "2026-07-02T05:49:54.971Z" },
+]
+
+[[package]]
+name = "openvino"
+version = "2026.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/00/1fc3ef6abe635b5527ef2167441ea65cff3620d568b4fc619c947e1df6ef/openvino-2026.5.1-23908-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f3274e86f2c6d8ac4d8af999c466864e36e170e427c01decf88eca8bd56e7141", size = 34493493, upload-time = "2026-12-09T15:02:28.519Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/ff/3a5d14755dd0ff549544f1119981d47d4bf1f26a7dac54f79be0b1c4a283/openvino-2026.5.1-23908-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:e5861b1d6cc8ad199fe47700a5fe30b181d33363c8ad01663ee76f414b558d00", size = 60610081, upload-time = "2026-12-09T15:02:34.381Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/2a/2d6ae0fd6114f8fb8905858e9ceff7c85f928251be14ec446c2ae9cbdd11/openvino-2026.5.1-23908-cp312-cp312-manylinux_2_35_aarch64.whl", hash = "sha256:1361d53a3a0c9f1f4b320c0c009cd68cca50ef78267f5577d6f86da7d396a8c3", size = 31490444, upload-time = "2026-12-09T15:02:39.656Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/4f/8f8da7581d2e96dff8f372cc5fc452799a407789e7a0922abf4e702a2896/openvino-2026.5.1-23908-cp312-cp312-win_amd64.whl", hash = "sha256:4820625a8b4e1070738ada559b0007200e6942fd73694102cef897397a1aa969", size = 87603817, upload-time = "2026-12-09T15:02:49.809Z" },
 ]
 
 [[package]]

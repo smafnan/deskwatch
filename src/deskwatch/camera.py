@@ -273,9 +273,16 @@ class CaptureThread:
     def latest(self, timeout: float = 2.0):
         """The newest frame, or None if capture is not currently producing."""
         try:
-            return self.queue.get(timeout=timeout)
+            frame = self.queue.get(timeout=timeout)
         except queue.Empty:
             return None
+        # If more than one is waiting, the reader has fallen behind the camera.
+        # Take the newest and let the older ones go: a stale picture is no use.
+        while True:
+            try:
+                frame = self.queue.get_nowait()
+            except queue.Empty:
+                return frame
 
     def _run(
         self, stop: threading.Event, previous: threading.Thread | None = None
@@ -328,7 +335,7 @@ class CaptureThread:
                 self._report(stop, CAMERA_OK)
                 self._backoff = RECONNECT_MIN_S
 
-            began = time.monotonic()
+            began = time.perf_counter()
             try:
                 frame = self.source.read()
             except Exception:
@@ -346,7 +353,9 @@ class CaptureThread:
             if not stop.is_set():
                 self._offer(frame)
             # Pace the loop, counting the read itself as part of the interval.
-            remaining = max(self.interval, MIN_CAPTURE_INTERVAL_S) - (time.monotonic() - began)
+            # perf_counter, not monotonic: on Windows (before Python 3.13)
+            # monotonic only moves every 15.6 ms, which is half a picture.
+            remaining = max(self.interval, MIN_CAPTURE_INTERVAL_S) - (time.perf_counter() - began)
             if remaining > 0.05:
                 # wait() returns early on stop, so shutdown stays snappy.
                 if stop.wait(remaining):

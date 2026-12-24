@@ -7,16 +7,20 @@ import pytest
 from deskwatch.attention import (
     ABSENT_AFTER_S,
     ACTION_TRACK,
+    EYES_CLOSED,
     GAZE_SETTLE_S,
     GAZE_TRACK,
     GLANCE_S,
     HAND_AT_FACE,
     PHONE,
+    TALKING,
+    YAWNING,
     Attention,
     Gaze,
     Run,
     focus_stats,
 )
+from deskwatch.face import FaceReading
 from deskwatch.signals import Body, Hand, Head
 
 FPS = 10
@@ -474,3 +478,160 @@ def test_a_hole_in_the_record_is_not_a_forgiven_glance():
     assert s.focused_s == 100
     assert s.longest_focus_s == 50
 
+
+
+# -- with the face model: eyes, blinks, mouth, gestures -------------------------
+
+
+def face(yaw=0.0, pitch=0.0, eye_yaw=0.0, eye_pitch=0.0, blink=0.05, mouth=0.02):
+    return FaceReading(yaw, pitch, 0.0, eye_yaw, eye_pitch, blink, blink, mouth)
+
+
+def test_eyes_alone_can_look_away_while_the_head_stays_still():
+    c = Clock()
+    c.run(20, body(), face=face())
+    assert c.last.gaze is Gaze.SCREEN and c.last.eyes and c.last.calibrated
+    # The head has not moved a degree; the eyes have gone to the other screen.
+    m = c.run(1, body(), face=face(eye_yaw=28))
+    assert m.gaze is Gaze.LEFT
+    assert m.yaw == pytest.approx(28, abs=2)
+    assert c.run(1, body(), face=face(eye_yaw=-28)).gaze is Gaze.RIGHT
+    assert c.run(1, body(), face=face(eye_pitch=22)).gaze is Gaze.DOWN
+
+
+def test_head_and_eyes_add_up_and_can_cancel():
+    c = Clock()
+    c.run(20, body(), face=face())
+    # Head turned left, eyes still on the screen: not a look away.
+    assert c.run(1, body(yaw=25), face=face(yaw=25, eye_yaw=-22)).gaze is Gaze.SCREEN
+    # A little of each, the same way: together they are.
+    assert c.run(1, body(yaw=12), face=face(yaw=12, eye_yaw=12)).gaze is Gaze.LEFT
+
+
+@pytest.mark.parametrize("yaw,expected", [(30, Gaze.LEFT), (-30, Gaze.RIGHT)])
+def test_left_is_left_whichever_instrument_measured_it(yaw, expected):
+    with_points, with_face = Clock(), Clock()
+    with_points.settle()
+    with_face.run(20, body(), face=face())
+    assert with_points.run(1, body(yaw)).gaze is expected
+    assert with_face.run(1, body(yaw), face=face(yaw=yaw)).gaze is expected
+
+
+def test_each_instrument_is_compared_with_its_own_usual_direction():
+    """The face model and the five points do not agree to the degree. Here the
+    face model reads everything 15 degrees further left than the points do;
+    neither is a look away, and neither becomes one when the other drops out."""
+    c = Clock()
+    c.run(20, body(yaw=0), face=face(yaw=15))
+    assert c.last.gaze is Gaze.SCREEN
+    m = c.run(2, body(yaw=0))  # the face model loses the face
+    assert m.gaze is Gaze.SCREEN and not m.eyes and m.calibrated
+    assert m.yaw == pytest.approx(0, abs=1)
+    m = c.run(2, body(yaw=0), face=face(yaw=15))  # and finds it again
+    assert m.gaze is Gaze.SCREEN and m.eyes
+    assert kinds(c.att.drain()) == [], "the screen run was never interrupted"
+
+
+def test_setting_the_direction_by_hand_resets_both_instruments():
+    c = Clock()
+    c.run(20, body(), face=face())
+    c.att.recentre()
+    m = c.run(2, body(yaw=30), face=face(yaw=30))
+    assert m.gaze is Gaze.SCREEN, "where they face now is the screen"
+
+
+def test_blinks_are_counted_and_do_not_move_the_gaze():
+    c = Clock()
+    c.run(20, body(), face=face(eye_yaw=5))
+    for _ in range(4):
+        c.run(0.2, body(), face=face(eye_yaw=-40, blink=0.9))  # shut: direction is noise
+        m = c.run(2, body(), face=face(eye_yaw=5))
+    assert m.blinks == 4
+    assert m.gaze is Gaze.SCREEN
+    assert EYES_CLOSED not in m.actions
+    assert kinds(c.att.drain()) == []
+
+
+def test_blinks_are_forgotten_after_a_minute_and_unknown_without_a_face():
+    c = Clock()
+    c.run(5, body(), face=face())
+    c.run(0.2, body(), face=face(blink=0.9))
+    assert c.run(1, body(), face=face()).blinks == 1
+    assert c.run(61, body(), face=face()).blinks == 0
+    assert c.run(1, body()).blinks is None
+
+
+def test_eyes_shut_for_longer_than_a_blink_are_eyes_closed():
+    c = Clock()
+    c.run(20, body(), face=face())
+    m = c.run(3, body(), face=face(blink=0.95))
+    assert EYES_CLOSED in m.actions
+    m = c.run(1, body(), face=face())
+    assert EYES_CLOSED not in m.actions and m.blinks == 0, "that was not a blink"
+    runs = [r for r in c.att.drain() if r.kind == EYES_CLOSED]
+    assert len(runs) == 1 and runs[0].duration == pytest.approx(3, abs=0.4)
+
+
+def test_a_wink_is_not_eyes_closed():
+    c = Clock()
+    c.run(20, body(), face=face())
+    wink = FaceReading(0, 0, 0, 0, 0, 0.95, 0.05, 0.02)
+    assert EYES_CLOSED not in c.run(3, body(), face=wink).actions
+
+
+def test_lowered_lids_while_looking_down_are_not_eyes_closed():
+    c = Clock()
+    c.run(20, body(), face=face())
+    m = c.run(4, body(pitch=25), face=face(pitch=25, blink=0.8))
+    assert m.gaze is Gaze.DOWN
+    assert EYES_CLOSED not in m.actions
+
+
+def test_a_moving_mouth_is_talking_and_a_still_one_is_not():
+    c = Clock()
+    c.run(20, body(), face=face())
+    for i in range(40):  # four seconds of speech
+        m = c.run(DT, body(), face=face(mouth=0.05 + 0.18 * (i % 3 == 0)))
+    assert TALKING in m.actions and YAWNING not in m.actions
+    m = c.run(4, body(), face=face(mouth=0.03))
+    assert TALKING not in m.actions
+    talked = [r for r in c.att.drain() if r.kind == TALKING]
+    assert len(talked) == 1, "pauses between words do not make a dozen runs"
+
+
+def test_a_mouth_held_wide_open_is_a_yawn_not_talk():
+    c = Clock()
+    c.run(20, body(), face=face())
+    c.run(0.5, body(), face=face(mouth=0.4))
+    m = c.run(2.5, body(), face=face(mouth=0.8))
+    assert YAWNING in m.actions and TALKING not in m.actions
+    c.run(2, body(), face=face())
+    assert [r.kind for r in c.att.drain() if r.kind in (YAWNING, TALKING)] == [YAWNING]
+
+
+def test_a_gesture_held_for_a_moment_is_recorded():
+    c = Clock()
+    c.settle()
+    assert "thumbs_up" not in c.run(0.2, body(), gestures=("thumbs_up",)).actions
+    m = c.run(2, body(), gestures=("thumbs_up",))
+    assert "thumbs_up" in m.actions
+    c.run(2, body())
+    runs = [r for r in c.att.drain() if r.kind == "thumbs_up"]
+    assert len(runs) == 1 and runs[0].track == ACTION_TRACK
+    assert runs[0].duration == pytest.approx(2.2, abs=0.4)
+
+
+def test_nothing_from_the_face_outlives_the_person_leaving():
+    c = Clock()
+    c.run(20, body(), face=face())
+    c.run(3, body(), face=face(blink=0.95), gestures=("open_palm",))
+    m = c.run(3, None, face=face(blink=0.95), gestures=("open_palm",))
+    assert m.gaze is Gaze.ABSENT
+    assert m.actions == () and m.blinks is None and not m.eyes
+
+
+def test_every_action_has_a_wait_and_two_labels():
+    from deskwatch.attention import ACTION_LABELS, ACTION_WAITS, PAST_LABELS
+
+    assert set(ACTION_WAITS) == set(ACTION_LABELS)
+    assert set(ACTION_LABELS) <= set(PAST_LABELS)

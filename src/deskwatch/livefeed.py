@@ -9,8 +9,9 @@ Two jobs:
     hold up a frame.
 
 What travels is numbers: keypoints, angles, labels. **No picture ever goes into
-a message.** The Live page draws a figure from the keypoints.
-
+a message.** The Live page draws a figure from the keypoints. From the face
+model only eight numbers travel (three head angles, two eye angles, how closed
+each eye is, how open the mouth is) -- never the face's own points.
 Nothing here is written to disk. The runs that Attention closes ("looked left,
 16:42:07 to 16:42:10") are handed to the tracker, which stores them.
 """
@@ -27,6 +28,8 @@ from collections.abc import Sequence
 
 from .activities import ACTIVITY_LABELS, DetectedObject, Person, objects_in_hand
 from .attention import ACTION_LABELS, GAZE_LABELS, Attention, Moment, Run
+from .face import FaceReading
+from .hands import SeenHand
 from .posture import L_SHOULDER, L_WRIST, NOSE, R_SHOULDER, R_WRIST, PostureResult
 from .signals import HAND_AT_FACE, KeypointSmoother, read_body
 
@@ -37,6 +40,11 @@ KEY_HEADER = "X-DeskWatch-Live-Key"
 
 #: Objects found by the once-a-second look are trusted for this long.
 OBJECTS_FRESH_S = 1.6
+#: Hands are looked for less often than the body; a sighting is shown this long.
+HANDS_FRESH_S = 0.5
+#: Blinks last about a tenth of a second. Looking less often than this many
+#: times a second misses too many of them to count.
+BLINK_COUNT_MIN_FPS = 15.0
 #: A box has to overlap the person we were following by this much to be them.
 FOLLOW_OVERLAP = 0.2
 
@@ -72,6 +80,8 @@ class LiveFeed:
         self._following: Person | None = None
         self._objects: Sequence[DetectedObject] = ()
         self._objects_at = float("-inf")
+        self._hands: tuple[SeenHand, ...] = ()
+        self._hands_at = float("-inf")
         self._seq = 0
         self._fps = 0.0
         self._last_frame_at: float | None = None
@@ -86,6 +96,14 @@ class LiveFeed:
     def saw_objects(self, t: float, objects: Sequence[DetectedObject]) -> None:
         self._objects, self._objects_at = tuple(objects), t
 
+    def saw_hands(self, t: float, hands: Sequence[SeenHand]) -> None:
+        self._hands, self._hands_at = tuple(hands), t
+
+    def choose(self, people: Sequence[Person]) -> int | None:
+        """Which of `people` the next frame() will follow. The tracker asks
+        first, so it can read that person's face and hands."""
+        return self._pick(people)
+
     def frame(
         self,
         t: float,
@@ -94,8 +112,10 @@ class LiveFeed:
         aspect: float,
         *,
         took_ms: float = 0.0,
+        face: FaceReading | None = None,
     ) -> tuple[Moment, dict]:
-        """One frame's people in; the moment and the message to publish out."""
+        """One frame's people in; the moment and the message to publish out.
+        `face` is the face model's reading of the person choose() named."""
         if self._last_frame_at is not None and t > self._last_frame_at:
             inst = 1.0 / (t - self._last_frame_at)
             self._fps = inst if self._fps == 0 else 0.8 * self._fps + 0.2 * inst
@@ -120,6 +140,7 @@ class LiveFeed:
         smoothed = Person(person.x1, person.y1, person.x2, person.y2, person.confidence, kps)
         held = {OBJECT_NAMES.get(o.name, o.name) for o in objects_in_hand(smoothed, objects)}
         at_face = self._at_face(kps, body.shoulder_width, objects, aspect)
+        hands = self._hands if 0 <= t - self._hands_at <= HANDS_FRESH_S else ()
 
         moment = self.attention.update(
             t,
@@ -128,17 +149,20 @@ class LiveFeed:
             held=tuple(held),
             at_face=tuple(at_face),
             points=self._movement_points(kps, body.shoulder_width, aspect),
+            face=face,
+            gestures=tuple(h.gesture for h in hands if h.gesture),
         )
-        return moment, self._message(t, moment, smoothed, posture, people, aspect, body)
-
+        return moment, self._message(
+            t, moment, smoothed, posture, people, aspect, body, face, hands
+        )
     def stop(self, t: float) -> None:
         """Watching stopped: pause, camera gone, shutdown."""
         self.attention.stop(t)
         self._following = None
         self._smooth.reset()
+        self._hands, self._hands_at = (), float("-inf")
         self._last_frame_at = None
         self._fps = 0.0
-
     def recentre(self) -> None:
         self.attention.recentre()
 
@@ -238,6 +262,8 @@ class LiveFeed:
         people: Sequence[Person],
         aspect: float,
         body=None,
+        face: FaceReading | None = None,
+        hands: Sequence[SeenHand] = (),
     ) -> dict:
         self._collect()
         self._seq += 1
@@ -264,6 +290,13 @@ class LiveFeed:
             "move": round(moment.movement, 3),
             "yaw": _r(moment.yaw),
             "pitch": _r(moment.pitch),
+            # True when the direction above was measured on the eyes too.
+            "eyes": moment.eyes,
+            "blinks": (
+                moment.blinks
+                if moment.blinks is not None and self._fps >= BLINK_COUNT_MIN_FPS
+                else None
+            ),
             "objects": [
                 {
                     "n": OBJECT_NAMES.get(o.name, o.name),
@@ -290,6 +323,22 @@ class LiveFeed:
                 if body is not None
                 else []
             )
+            if face is not None:
+                # Eight numbers. The face's own points stay in face.py.
+                msg["face"] = {
+                    "yaw": _r(face.yaw),
+                    "pitch": _r(face.pitch),
+                    "roll": _r(face.roll),
+                    "ex": _r(face.eye_yaw),
+                    "ey": _r(face.eye_pitch),
+                    "bl": _r(face.blink_left, 2),
+                    "br": _r(face.blink_right, 2),
+                    "mouth": _r(face.mouth_open, 2),
+                }
+            msg["hand_points"] = [
+                {"s": h.side, "g": h.gesture, "p": [list(pt) for pt in h.points]}
+                for h in hands
+            ]
             msg["others"] = [
                 [round(v, 4) for v in (p.x1, p.y1, p.x2, p.y2)]
                 for p in people

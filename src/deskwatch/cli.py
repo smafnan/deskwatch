@@ -301,6 +301,30 @@ def cmd_doctor(args) -> int:
         else:
             print(f"{ok} model {name}: present and verified")
 
+    # 2b. The optional extras: the face and hand models, and what the models
+    # run on. None of these is needed to track; each makes the Live page finer.
+    for name, gives in (
+        (config.face_model, "eye direction and blinks"),
+        (config.hand_model, "hands and gestures"),
+    ):
+        path = data_dir / name
+        expected = WEIGHTS_SHA256.get(name)
+        if not path.is_file():
+            print(f"{warn} model {name}: missing, so no {gives} - run `deskwatch setup`")
+            warnings += 1
+        elif expected and _sha256(path) != expected:
+            print(f"{warn} model {name}: present but not the pinned build")
+            warnings += 1
+        else:
+            print(f"{ok} model {name}: present and verified ({gives})")
+    from . import ovrun
+
+    device = ovrun.choose_device(config.accelerator, ovrun.available_devices())
+    if device is None:
+        print(f"{ok} speed: PyTorch on the processor (OpenVINO is off or not installed)")
+    else:
+        print(f"{ok} speed: OpenVINO on {device}")
+
     # 3. Zones.
     zones = config.zone_objects()
     if zones:

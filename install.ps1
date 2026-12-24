@@ -44,7 +44,7 @@ Say "Installing dependencies (uv sync) - this downloads ~1-2 GB the first time"
 uv sync
 Check "Installing dependencies (uv sync)"
 
-# 3. models (network: ~12 MB, pinned + SHA256-verified)
+# 3. models (network: ~26 MB, pinned + SHA256-verified)
 Say "Downloading the AI models (deskwatch setup)"
 uv run --no-sync deskwatch setup
 Check "Downloading the models (deskwatch setup)"

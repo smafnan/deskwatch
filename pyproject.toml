@@ -17,6 +17,11 @@ dependencies = [
     # Accessibility permission, or a Wayland session on Linux), DeskWatch logs
     # a warning and carries on.
     "pynput>=1.7",
+    # Runs every model: the two YOLO models on an Intel AI chip or graphics
+    # chip (or faster on the processor), and the small face and hand models on
+    # the processor. Optional at runtime: without it the tracker uses PyTorch
+    # and reads no eyes or hands. Not built for Intel Macs, so left out there.
+    "openvino>=2026.0; sys_platform != 'darwin' or platform_machine == 'arm64'",
 ]
 
 [project.scripts]
@@ -29,6 +34,14 @@ dev = [
     "ruff>=0.6",
     # zoneinfo has no OS timezone database to fall back on under Windows.
     "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[tool.uv]
+# A package OpenVINO asks for and DeskWatch must not have:
+#   openvino-telemetry     usage reporting. Nothing leaves this computer.
+# (OpenVINO runs without it.)
+exclude-dependencies = [
+    "openvino-telemetry",
 ]
 
 [build-system]

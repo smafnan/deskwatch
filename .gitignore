@@ -36,3 +36,8 @@ __pycache__/
 *.pt              # model weights: downloaded by `deskwatch setup`
 .claude/          # local editor/tooling settings
 .DS_Store
+
+# Face and hand models: downloaded by `deskwatch setup`.
+*.task
+# Faster copies of the YOLO models, built on this computer at first start.
+*_openvino_model/

@@ -50,7 +50,7 @@ echo "uv: $(command -v uv)"
 say "Installing dependencies (uv sync) — this downloads ~1-2 GB the first time"
 uv sync
 
-# 3. models (network: ~12 MB, pinned + SHA256-verified) --------------------
+# 3. models (network: ~26 MB, pinned + SHA256-verified) --------------------
 say "Downloading the AI models (uv run deskwatch setup)"
 uv run --no-sync deskwatch setup
 

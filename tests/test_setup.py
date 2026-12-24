@@ -43,9 +43,31 @@ def test_sha256_matches_hashlib(tmp_path):
     assert setup_cmd._sha256(f) == hashlib.sha256(b"hello deskwatch").hexdigest()
 
 
-def test_release_is_pinned_not_latest():
-    assert "latest" not in setup_cmd.BASE_URL
-    assert setup_cmd.WEIGHTS_RELEASE in setup_cmd.BASE_URL
+def test_every_model_file_is_pinned_to_one_address_and_one_hash():
+    for model in setup_cmd.MODEL_FILES.values():
+        assert model.url.startswith("https://")
+        assert "latest" not in model.url, model.url
+        assert model.url.endswith("/" + model.name)
+        assert len(setup_cmd.WEIGHTS_SHA256[model.name]) == 64
+
+
+def test_setup_fetches_the_models_the_tracker_will_ask_for():
+    from deskwatch.config import Config
+
+    cfg = Config()
+    for name in (cfg.pose_weights, cfg.object_weights, cfg.face_model, cfg.hand_model):
+        assert name in setup_cmd.MODEL_FILES
+
+
+def test_a_model_that_is_not_a_pt_file_leaves_no_part_file_behind(tmp_path, monkeypatch):
+    name = "face_landmarker.task"
+    monkeypatch.setitem(setup_cmd.WEIGHTS_SHA256, name, "0" * 64)
+    _stub_download(monkeypatch, b"not the model")
+
+    with pytest.raises(RuntimeError, match="SHA256 mismatch"):
+        setup_cmd._download(name, tmp_path, context=None)
+
+    assert not list(tmp_path.iterdir())
 
 
 def test_download_keeps_a_file_whose_hash_matches(tmp_path, monkeypatch):

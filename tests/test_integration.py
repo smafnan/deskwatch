@@ -563,6 +563,10 @@ class SteppingClock:
     def monotonic(self) -> float:
         return self.mono
 
+    def perf_counter(self) -> float:
+        # The clock the loop paces itself on: forwards only, like monotonic.
+        return self.mono
+
     def sleep(self, seconds: float) -> None:
         self.wall += seconds
         self.mono += seconds

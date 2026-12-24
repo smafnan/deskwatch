@@ -38,10 +38,12 @@ A frozen `.app` / executable for users **without** Python or `uv`. The scaffold
 is in this directory (`entry.py`, `deskwatch.spec`); the build is not yet a
 turnkey artifact and is honestly marked experimental for three concrete reasons:
 
-1. **Size.** The bundle contains torch, ultralytics, and OpenCV — expect
-   1.5–2.5 GB. There is no getting around it while the detector is Ultralytics
-   YOLO. (The MediaPipe swap noted in the top-level README would shrink this by
-   ~20× and is the real fix if standalone size matters.)
+1. **Size.** The bundle contains torch, ultralytics, OpenVINO and OpenCV —
+   expect 1.5–2.5 GB. There is no getting around it while the detector is
+   Ultralytics YOLO. A packaged build also runs the YOLO models with PyTorch,
+   not on the Intel chips: converting them for OpenVINO is done by a small
+   Python child process, and a packaged app has no Python to start. (The face
+   and hand models need no conversion and run with OpenVINO either way.)
 2. **Dynamic imports.** torch/ultralytics/cv2 import modules and load data files
    at runtime that PyInstaller cannot see statically. The spec already uses
    `collect_all` for the worst offenders, but the first build will likely still

@@ -20,7 +20,10 @@ datas += [
 ]
 
 # Packages that resolve modules/data dynamically -- collect them wholesale.
-for pkg in ("ultralytics", "cv2"):
+# OpenVINO runs the face and hand models. (The YOLO models stay on PyTorch in
+# a packaged build: converting them for OpenVINO needs a Python to run the
+# conversion in, and a packaged app has none.)
+for pkg in ("ultralytics", "cv2", "openvino"):
     d, b, h = collect_all(pkg)
     datas += d
     binaries += b

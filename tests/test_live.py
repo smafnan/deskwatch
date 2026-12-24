@@ -24,7 +24,9 @@ from deskwatch.activities import Activity, DetectedObject, Person
 from deskwatch.attention import ACTION_TRACK, GAZE_TRACK, Run
 from deskwatch.camera import CaptureThread, FakeCamera
 from deskwatch.config import Config
-from deskwatch.livefeed import KEY_HEADER, LiveFeed, NullPublisher, Publisher
+from deskwatch.face import FaceReading
+from deskwatch.hands import SeenHand
+from deskwatch.livefeed import HANDS_FRESH_S, KEY_HEADER, LiveFeed, NullPublisher, Publisher
 from deskwatch.posture import Posture, PostureResult
 from deskwatch.tracker import Tracker
 from deskwatch.web.app import asset_version, create_app
@@ -812,12 +814,12 @@ def test_how_often_it_looks_depends_on_who_is_there(tmp_path):
     tracker, fake, _, recorder = live_tracker(tmp_path)
     try:
         cfg = tracker.config
-        tracker._person_seen_at = time.monotonic()
+        tracker._person_seen_at = time.perf_counter()
         recorder.viewers = 1
         assert tracker._fast_interval() == pytest.approx(1 / cfg.live_fps)
         recorder.viewers = 0
         assert tracker._fast_interval() == pytest.approx(1 / cfg.live_fps_background)
-        tracker._person_seen_at = time.monotonic() - 60
+        tracker._person_seen_at = time.perf_counter() - 60
         assert tracker._fast_interval() == pytest.approx(1 / cfg.live_fps_empty)
     finally:
         tracker.conn.close()
@@ -862,3 +864,219 @@ def test_the_capture_thread_reads_as_fast_as_it_is_told_to():
     finally:
         capture.stop()
     assert source.reads >= 12, "about fifty a second were asked for; five would be the old pace"
+
+
+def test_the_newest_frame_is_handed_over_when_the_reader_fell_behind():
+    capture = CaptureThread(FakeCamera([]))
+    old, new = np.zeros((2, 2, 3), np.uint8), np.ones((2, 2, 3), np.uint8)
+    capture.queue.put(old)
+    capture.queue.put(new)
+    assert capture.latest(timeout=0.01) is new
+    assert capture.latest(timeout=0.01) is None, "and the stale one is gone, not next"
+
+
+# --------------------------------------------------------------------------
+# The face and the hands: a few numbers more, and never the face itself
+# --------------------------------------------------------------------------
+
+A_FACE = FaceReading(4.0, -2.0, 1.0, 6.5, 3.25, 0.1, 0.12, 0.05)
+
+
+def a_hand(gesture=None, side="right"):
+    points = tuple((0.5 + i * 0.004, 0.6 - i * 0.004) for i in range(21))
+    return SeenHand(side, points, gesture, 0.9 if gesture else 0.0)
+
+
+def test_a_face_adds_eight_numbers_to_the_message_and_nothing_else():
+    feed = LiveFeed()
+    _, without = feed.frame(T0, [someone()], [SITTING], ASPECT)
+    assert "face" not in without and without["eyes"] is False
+
+    _, message = feed.frame(T0 + 0.1, [someone()], [SITTING], ASPECT, face=A_FACE)
+    assert message["eyes"] is True
+    assert message["face"] == {
+        "yaw": 4.0, "pitch": -2.0, "roll": 1.0, "ex": 6.5, "ey": 3.2,
+        "bl": 0.1, "br": 0.12, "mouth": 0.05,
+    }  # fmt: skip
+    # No list long enough to be a face's points has come along with it.
+    extra = set(message) - set(without)
+    assert extra == {"face"}
+    assert all(isinstance(v, float) for v in message["face"].values())
+
+
+def test_looking_with_the_eyes_shows_up_in_the_message():
+    feed = LiveFeed()
+    for i in range(100):
+        feed.frame(T0 + i / 10, [someone()], [SITTING], ASPECT, face=A_FACE)
+    aside = FaceReading(4.0, -2.0, 1.0, 34.0, 3.25, 0.1, 0.12, 0.05)
+    for i in range(100, 110):
+        _, message = feed.frame(T0 + i / 10, [someone()], [SITTING], ASPECT, face=aside)
+    assert message["gaze"] == "left" and message["gaze_label"] == "Looking left"
+
+
+def test_hands_travel_as_points_and_a_held_gesture_becomes_an_action():
+    feed = LiveFeed()
+    watch(feed, T0, 2.0)
+    for i in range(12):
+        t = T0 + 2 + i / 10
+        feed.saw_hands(t, [a_hand("thumbs_up")])
+        _, message = feed.frame(t, [someone()], [SITTING], ASPECT)
+    hand = message["hand_points"][0]
+    assert hand["s"] == "right" and hand["g"] == "thumbs_up"
+    assert len(hand["p"]) == 21 and all(len(p) == 2 for p in hand["p"])
+    assert "thumbs_up" in message["actions"]
+    assert "Thumbs up" in message["action_labels"]
+
+
+def test_a_hand_seen_a_while_ago_is_not_drawn_as_if_it_were_still_there():
+    feed = LiveFeed()
+    feed.saw_hands(T0, [a_hand()])
+    _, fresh = feed.frame(T0 + 0.2, [someone()], [SITTING], ASPECT)
+    _, stale = feed.frame(T0 + 0.2 + HANDS_FRESH_S + 0.1, [someone()], [SITTING], ASPECT)
+    assert len(fresh["hand_points"]) == 1 and stale["hand_points"] == []
+    feed.saw_hands(T0 + 5, [a_hand()])
+    feed.stop(T0 + 5.1)
+    _, after = feed.frame(T0 + 5.2, [someone()], [SITTING], ASPECT)
+    assert after["hand_points"] == [], "pausing forgets the hands too"
+
+
+def test_blinks_are_only_reported_when_looking_often_enough_to_catch_them():
+    slow, quick = LiveFeed(), LiveFeed()
+    for i in range(40):
+        _, at_ten = slow.frame(T0 + i / 10, [someone()], [SITTING], ASPECT, face=A_FACE)
+    for i in range(120):
+        _, at_thirty = quick.frame(T0 + i / 30, [someone()], [SITTING], ASPECT, face=A_FACE)
+    assert at_ten["blinks"] is None
+    assert at_thirty["blinks"] == 0
+
+
+def test_the_tracker_is_told_who_will_be_followed_before_the_frame_is_used():
+    feed = LiveFeed()
+    near, far = someone(scale=0.09), someone(scale=0.03, centre=(0.3, 0.3))
+    assert feed.choose([]) is None
+    assert feed.choose([far, near]) == 1
+    feed.frame(T0, [far, near], [SITTING, SITTING], ASPECT)
+    assert feed.choose([near, far]) == 0, "the same person, wherever they are in the list"
+
+
+class FakeReader:
+    """Stands in for FaceReader / HandReader."""
+
+    def __init__(self, answer, fail_after: int | None = None) -> None:
+        self.answer = answer
+        self.calls: list[float] = []
+        self.closed = False
+        self.ready = True
+        self.fail_after = fail_after
+
+    def load(self) -> bool:
+        return True
+
+    def read(self, frame, kps, *rest):
+        self.calls.append(rest[-1] if rest and isinstance(rest[-1], float) else 0.0)
+        assert frame is not None and len(kps) == 17
+        if self.fail_after is not None and len(self.calls) > self.fail_after:
+            self.ready = False  # what the real readers do when the model breaks
+            return None if not isinstance(self.answer, tuple) else ()
+        return self.answer
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_without_the_model_files_the_tracker_has_no_face_or_hand_reader(tmp_path):
+    tracker, *_ = live_tracker(tmp_path)
+    try:
+        assert tracker.face is None and tracker.hands is None
+    finally:
+        tracker.conn.close()
+
+
+def test_with_the_model_files_there_the_readers_get_a_folder_to_unpack_into(tmp_path):
+    """Without that folder neither reader can load, and the live view would
+    quietly fall back to "head only"."""
+    from deskwatch.face import FaceReader
+    from deskwatch.hands import HandReader
+    from deskwatch.ovrun import CACHE_DIR_NAME
+
+    for name in (Config().face_model, Config().hand_model):
+        (tmp_path / name).write_bytes(b"present")
+    tracker = Tracker(
+        tmp_path, Config(), source=FakeCamera([]), perception=LivePerception(),
+        hotkey=NoHotkey(), publisher=Recorder(),
+    )
+    try:
+        assert isinstance(tracker.face, FaceReader) and isinstance(tracker.hands, HandReader)
+        assert tracker.face.cache_dir == tmp_path / CACHE_DIR_NAME
+        assert tracker.hands.cache_dir == tmp_path / CACHE_DIR_NAME
+        assert tracker.face.model_path == tmp_path / Config().face_model
+    finally:
+        tracker.conn.close()
+
+
+def test_the_face_is_read_on_every_look_and_the_hands_less_often(tmp_path):
+    tracker, fake, _, recorder = live_tracker(tmp_path)
+    tracker.face = FakeReader(A_FACE)
+    tracker.hands = FakeReader((a_hand("open_palm"),))
+    tracker.config.live_hands_fps = 3.0
+    try:
+        run_seconds(tracker, fake, T0, 4)
+        watching = [m for m in recorder.messages if m["watching"]]
+        assert len(tracker.face.calls) == len(watching) == 4 * 9
+        assert all(m["face"]["ex"] == 6.5 and m["eyes"] for m in watching)
+        assert 4 * 3 - 2 <= len(tracker.hands.calls) <= 4 * 3 + 2
+        assert watching[-1]["hand_points"][0]["g"] == "open_palm"
+        assert "open_palm" in watching[-1]["actions"]
+        assert watching[-1]["engine"] is None  # the stand-in has no backend to name
+    finally:
+        tracker.conn.close()
+
+
+def test_switching_the_face_and_hands_off_in_the_config_is_honoured(tmp_path):
+    for name in (Config().face_model, Config().hand_model):
+        (tmp_path / name).write_bytes(b"present")
+    cfg = Config(live_face=False, live_hands=False)
+    tracker = Tracker(
+        tmp_path, cfg, source=FakeCamera([]), perception=LivePerception(),
+        hotkey=NoHotkey(), publisher=Recorder(),
+    )
+    try:
+        assert tracker.face is None and tracker.hands is None
+    finally:
+        tracker.conn.close()
+
+
+def test_a_reader_that_breaks_is_dropped_and_tracking_goes_on(tmp_path):
+    tracker, fake, _, recorder = live_tracker(tmp_path)
+    tracker.face = FakeReader(A_FACE, fail_after=5)
+    tracker.hands = FakeReader((a_hand(),), fail_after=1)
+    try:
+        run_seconds(tracker, fake, T0, 3)
+        assert tracker.face is None and tracker.hands is None
+        watching = [m for m in recorder.messages if m["watching"]]
+        assert len(watching) == 3 * 9, "every look still produced a reading"
+        assert "face" in watching[0] and "face" not in watching[-1]
+        assert watching[-1]["gaze"] == "screen"
+    finally:
+        tracker.conn.close()
+
+
+def test_nobody_in_view_means_no_face_or_hands_are_looked_for(tmp_path):
+    tracker, fake, perception, _ = live_tracker(tmp_path)
+    tracker.face = FakeReader(A_FACE)
+    tracker.hands = FakeReader(())
+    perception.people = []
+    try:
+        run_seconds(tracker, fake, T0, 2)
+        assert tracker.face.calls == [] and tracker.hands.calls == []
+    finally:
+        tracker.conn.close()
+
+
+def test_the_readers_are_closed_when_the_tracker_stops(tmp_path):
+    tracker, fake, _, _ = live_tracker(tmp_path)
+    face_reader, hand_reader = FakeReader(A_FACE), FakeReader(())
+    tracker.face, tracker.hands = face_reader, hand_reader
+    run_seconds(tracker, fake, T0, 1)
+    tracker._shutdown()
+    assert face_reader.closed and hand_reader.closed

@@ -103,8 +103,8 @@ Needs **Python 3.12** and [**uv**](https://docs.astral.sh/uv/).
 ```bash
 brew install uv                  # macOS; see docs.astral.sh/uv for Linux/Windows
 uv sync                          # NETWORK — downloads packages (~1-2 GB, incl. torch). Once.
-uv run deskwatch setup           # NETWORK — downloads the two AI models (~12 MB),
-                                 #   pinned to a fixed release and verified by SHA256.
+uv run deskwatch setup           # NETWORK — downloads the four AI model files (~26 MB),
+                                 #   each from a fixed address and verified by SHA256.
                                  #   This is the LAST step that touches the internet.
 ```
 </details>
@@ -121,7 +121,12 @@ Then open **http://127.0.0.1:8752**.
 
 `doctor` really opens the camera and waits for a frame (use `--no-camera` to skip
 that), so "camera: opens" means it does. While DeskWatch is running it asks the
-tracker instead of fighting it for the device.
+tracker instead of fighting it for the device. It also says which chip the models will
+run on ("speed: OpenVINO on …").
+
+The first start after `setup` takes ten to twenty-five seconds longer than later ones:
+the two YOLO models are converted once, on your computer, into the form its chips run
+fastest. Nothing is downloaded for that.
 
 **Camera permission**, the first time:
 
@@ -319,8 +324,13 @@ DeskWatch if it crashes, not if you stopped it on purpose.
   activity segments, your corrections, your settings, text logs, and **moments** — lines
   like "looked left, 16:42:07 to 16:42:10" or "phone in hand, 12 s". Moments are kept for
   90 days and then dropped.
-- **The Live page is fed numbers, never pictures.** A reading is about a kilobyte: body
-  points, two head angles, a few words. The tracker hands it to the dashboard over a
+- **The Live page is fed numbers, never pictures.** A reading is one to two kilobytes:
+  body points, hand points, eight numbers about your face (three angles of the head, two
+  of the eyes, how closed each eye is, how open the mouth is), a few words. The face
+  model places 478 points on a face to work those eight numbers out; **those points are
+  never stored and never sent anywhere**, not even to the Live page — they are dropped
+  with the frame, and a test fails if a ninth number is ever added. The tracker hands
+  each reading to the dashboard over a
   connection that never leaves this computer (`127.0.0.1`), and the dashboard keeps only
   the newest reading and ten minutes of head angles, in memory, gone when it stops. Only
   the tracker can feed it (a key kept in the data folder), and no other website's script
@@ -330,9 +340,21 @@ DeskWatch if it crashes, not if you stopped it on purpose.
   htmx is bundled in the repo, not loaded from a CDN. Ultralytics telemetry is switched
   off in code, its start-up internet check is switched off (`YOLO_OFFLINE`), and models
   load from an absolute local file path (loading by *name* is what makes Ultralytics
-  phone home).
-- The **only** step that uses the network is `deskwatch setup` — and the model weights it
-  fetches are pinned to a fixed release and verified against SHA256 hashes committed in
+  phone home). OpenVINO's usage-reporting package (`openvino-telemetry`) is deliberately
+  left out of the install; OpenVINO runs without it.
+- **Google's MediaPipe library is not used, though two of its models are.** The face and
+  hand models are Google's and are normally run with that library. When it was tried here
+  (version 1.5.0, on Windows) the process opened a connection to a Google address while
+  the models ran; the library's program file contains a usage-logging client; and no
+  setting was found that switches it off. What was sent was not examined. So the library
+  is not installed, and the same model files are run with OpenVINO instead.
+- **This was checked, not assumed.** With the final build the tracker — converting its
+  models, then running every model on a still photograph — was watched from a separate
+  process about twenty times a second for any connection to an address other than this
+  computer. There were none.
+- The **only** step that uses the network is `deskwatch setup` — and the four model
+  files it fetches (two from Ultralytics' releases on GitHub, two from Google's model
+  storage) come from fixed addresses and are verified against SHA256 hashes committed in
   this repo, because `.pt` files are pickles and loading a pickle executes code.
 - **The dashboard defends itself from your browser.** Binding to localhost does not stop a
   hostile web page from firing cross-origin form POSTs at `127.0.0.1:8752` (or reading it
@@ -386,14 +408,38 @@ Once a second, every second:
 7. **The state machine** turns noisy per-second guesses into clean segments.
 
 Between those once-a-second looks, while someone is in view, the tracker takes **fast
-looks**: the pose model alone, on a smaller picture — about ten a second while a Live page
-is open, about four a second otherwise, two a second in an empty room.
+looks**: the pose model on a smaller picture, then the face model, and a few times a
+second the hand model — up to thirty a second while a Live page is open (as fast as a
+webcam delivers pictures), about eight a second otherwise, two a second in an empty room.
 
+- **The models** are YOLO26 (pose and objects) and Google's face-landmark and
+  hand-landmark models. All of them are run by **OpenVINO**. On a computer with an Intel
+  AI chip (NPU) the YOLO models run there; otherwise on Intel graphics, otherwise on the
+  processor; and if OpenVINO cannot be used at all, PyTorch runs YOLO as before and the
+  face and hand models are simply not there. The AI chip is preferred over the graphics
+  chip on purpose: the graphics chip was faster per look (2 ms against 5) but dozed off
+  between looks and then took half a second to wake, which a live view cannot afford.
+  `"accelerator"` in `config.json` chooses: `"auto"`, `"NPU"`, `"GPU"`, `"CPU"` or `"off"`.
 - **Head direction** comes from the nose, eyes and ears: how far the nose sits from the
   middle of the eyes gives left/right, how far it sits below them gives up/down, both
   measured in eye-distances so that sitting nearer or further changes nothing. When one
   eye is hidden the head is in profile; when the face is gone but the shoulders are there
   it is turned away.
+- **The eyes**, when the face is near enough and not turned more than about 38° away:
+  the face model gives the head's angles from the whole face, where each iris sits
+  between the corners of its eye, how closed each eye is and how open the mouth is. Head
+  and eyes are added together, so a glance at the other screen with the head held still
+  is seen. A face the model cannot really read — too far, too turned, half hidden — is
+  left to the five points above; the model has to find the face a second time where its
+  own points say it is before any of its numbers are used.
+- **Blinks, closed eyes, talking, yawning** come from those numbers: both eyes shut for
+  under a second is a blink, for over a second is eyes closed; a mouth that keeps
+  opening and closing is talking (or chewing — the camera cannot tell); one held wide
+  open for a second is a yawn.
+- **Hands**: 21 points a hand, looked for beyond each wrist the pose model can see. Six
+  signs are named from which fingers are straight and which are curled — thumbs up,
+  thumbs down, open palm, pointing up, peace sign, rock sign — and only on a hand that
+  is held up, so hands at rest on a desk are nothing.
 - **Your usual direction** starts as the first second's, is followed slowly as you
   slump or shift, and is moved outright if your head points somewhere else for clearly
   longer (one and a half times as long, over the last half hour). So a camera off to one
@@ -468,37 +514,44 @@ many stray sightings an empty room forgives (one, `AWAY_IGNORED_SIGHTING_TICKS`)
 
 ### CPU
 
-Measured on one Windows laptop (Intel Core Ultra 7 258V, 8 threads, no graphics card
-used), December 2026:
+Measured on one Windows laptop (Intel Core Ultra 7 258V: 8 cores, Intel Arc graphics and
+an Intel AI chip), December 2026, with the YOLO models on the AI chip and the face and
+hand models on the processor:
 
 | What is happening | Looks a second | Tracker's processor use | Memory |
 | --- | --- | --- | --- |
-| Empty room, real webcam | 2 | 44% of one core (5.5% of the processor) | 640 MB |
-| Someone in view, no Live page open | about 4 | 59% of one core (7%) | 445 MB |
-| Someone in view, Live page open | about 10 | 101% of one core (13%) | 445 MB |
+| Empty room | 2 | 4% of one core (0.5% of the processor) | 300 MB |
+| Someone in view, no Live page open | 7 | 22% of one core (3%) | 300 MB |
+| Someone in view, Live page open | 29 | 66–74% of one core (8–9%) | 300 MB |
 
-The last two rows are the real tracker loop and the real models with a still photo of a
-person standing in for the webcam, because nobody was in front of the camera when they
-were measured; the first row is the real webcam. With a Live page open, a reading reached
-the page a median of 47 ms after its picture was taken from the camera (95%: 141 ms). The
-webcam's own delay before that is not in the figure. The live view asks for twelve looks
-a second and gets about ten on this machine.
+One fast look takes about 10 ms from picture to reading: 5 for the pose model, 4 for the
+face, the rest for everything else. The once-a-second full look takes about 20 ms.
+
+All three rows are the real tracker loop and the real models with a still photograph
+standing in for the webcam, delivered thirty times a second the way a webcam delivers
+frames. A real webcam adds its own cost on top (reading and shrinking each picture), and
+its own delay before a picture exists at all; neither is in these figures. On a computer
+without an Intel AI chip or Intel graphics the models run on the processor and cost more:
+the same laptop held to its processor measured 8 ms for the pose model instead of 5, and
+with PyTorch instead of OpenVINO, 45 ms — which is ten looks a second, not thirty.
 
 If that is more than you want to spend, `config.json` in the data directory has the
-dials: `live_fps` (Live page open, default 12), `live_fps_background` (default 5),
-`live_fps_empty` (default 2), `live_imgsz` (the size of the fast look, default 384), and
+dials: `live_fps` (Live page open, default 30), `live_fps_background` (default 8),
+`live_fps_empty` (default 2), `live_imgsz` (the size of the fast look, default 384),
+`live_face` and `live_hands` (default `true`), `live_hands_fps` (default 6), and
 `"live_enabled": false` switches the fast looks off altogether, which leaves the
-once-a-second tracker of before (about 40% of one core on the same laptop and webcam).
+once-a-second tracker of before.
 
-That figure depends on one line. The maths library underneath keeps its worker threads
-spinning for a fifth of a second after every burst of work, waiting for more — and at one
-burst a second that was most of the CPU: the same command measured 131–155% of one core
-before `deskwatch tracker` told the library to let them sleep. If you set `KMP_BLOCKTIME`
-or `OMP_WAIT_POLICY` yourself, your value is kept.
+When PyTorch does the work, the cost depends on one line. The maths library underneath
+keeps its worker threads spinning for a fifth of a second after every burst of work,
+waiting for more — and at one burst a second that was most of the CPU: the same command
+measured 131–155% of one core before `deskwatch tracker` told the library to let them
+sleep. If you set `KMP_BLOCKTIME` or `OMP_WAIT_POLICY` yourself, your value is kept.
 
 On macOS an earlier measurement, before the live view existed, was 20–25% of one core,
 about half of it simply the cost of having a webcam open there. Neither macOS nor Linux
-has been measured with the live view.
+has been measured with the live view or with OpenVINO. OpenVINO is not built for Intel
+Macs, so there the tracker uses PyTorch and reads no eyes or hands.
 
 ## Tests
 
@@ -506,7 +559,7 @@ has been measured with the live view.
 uv run pytest
 ```
 
-**475 tests, none of which need a camera or the YOLO models.** They cover the state
+**619 tests, none of which need a camera or any of the models.** They cover the state
 machine (flicker, backdating, minimum segments, both pause kinds, deterministic replay),
 posture geometry (including the head-and-shoulders webcam case, which was found by running
 against a real camera and finding it broke), the activity rules (every one of them,
@@ -522,19 +575,33 @@ still holds in memory, the clock being set back, the process lifecycle with real
 not stop), the live view (head direction on a made-up head turned to known angles, looks
 that flicker at a limit, focus counted across glances, a reading travelling from the
 tracker to a browser over a real connection, the key that guards the feed, a deletion
-reaching an open page), and the privacy guarantee. CI runs the suite on macOS, Linux, and Windows.
+reaching an open page), the fast engine (which chip is chosen, stepping down from chip to
+processor to PyTorch when one fails, a packaged app not trying to convert), the face (a
+made-up head turned to known angles read back from its points, an open mouth not counting
+as a nod, eyes, blinks told from closed eyes, talking, yawning, a face turned too far
+being left alone, a reading being eight numbers and no more), hands (each sign on a
+made-up hand, and no sign on a fist, a hand at rest or a hand not held up), and the
+privacy guarantee. CI runs the suite on macOS, Linux, and Windows, without the models and
+without OpenVINO or PyTorch installed.
 
 ---
 
 ## Not built, on purpose
 
 No face recognition or per-person tracking. No screen or app tracking. No audio, ever. No
-alerts or nudges. No cloud, no accounts, no mobile app. No emotion detection. No eye
-tracking.
+alerts or nudges. No cloud, no accounts, no mobile app. No emotion or mood detection. No
+tracking of *what* you look at: DeskWatch knows roughly which way your eyes point, not
+which window, line or word they are on.
 
-The Live page does measure where your head points and adds up the time it pointed at the
-screen. That is a fact about your head, not a score of your attention: it is shown as
-minutes and counts, never as a grade.
+The Live page does measure where your head and eyes point and adds up the time they
+pointed at the screen. That is a fact about your head, not a score of your attention: it
+is shown as minutes and counts, never as a grade.
+
+None of the new readings — eye direction, blinks, talking, yawning, hand signs — has been
+checked against a person whose real behaviour was written down at the same time. They
+were checked on photographs and on made-up faces and hands: that left is left, that a
+closed eye reads as closed, that a still picture gives still numbers. How often they are
+right on you, in your light, with your glasses, is not known yet.
 
 **If you want to know whether desk time was work or browsing**, a camera fundamentally
 cannot tell you. The honest options are: label it yourself, or add a local screen tracker
@@ -561,5 +628,9 @@ audio, ever** — which is also the thing most likely to cause you legal trouble
 This isn't a stylistic choice: DeskWatch uses [Ultralytics](https://github.com/ultralytics/ultralytics)
 YOLO for pose and object detection, which is AGPL-3.0, and that license reaches work built
 on top of it. If you want to build something closed-source from this, you'd need to replace
-the detector — [MediaPipe](https://ai.google.dev/edge/mediapipe) (Apache-2.0) is the usual
-escape hatch.
+the detector.
+
+The face and hand models are Google's, published with
+[MediaPipe](https://ai.google.dev/edge/mediapipe) under Apache-2.0; they are downloaded by
+`deskwatch setup`, not shipped in this repo. [OpenVINO](https://github.com/openvinotoolkit/openvino),
+which runs them, is Apache-2.0.

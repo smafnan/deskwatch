@@ -28,13 +28,23 @@ from . import db
 from .activities import Activity
 from .config import HEARTBEAT_S, NO_DATA_GAP_S, TICK_S, Config
 from .detector import Perception, resolve_weights
+from .face import FaceReader
 from .fsm import Control, FsmState, PauseReason, Segment, flush, forget, step
+from .hands import HandReader
 from .hotkey import HotkeyListener, NullHotkey
 from .livefeed import LiveFeed, NullPublisher, Publisher, describe_activity
 from .observations import Observer, frame_stats, motion_energy
+from .ovrun import CACHE_DIR_NAME
 from .rollups import format_clock, format_duration
 
 log = logging.getLogger(__name__)
+
+#: The clock the loop paces itself on. It only ever runs forwards, whatever is
+#: done to the system clock -- and unlike time.monotonic on Windows (before
+#: Python 3.13, where that one moves in 15.6 ms steps) it is fine enough to
+#: time thirty looks a second.
+def _clock() -> float:
+    return time.perf_counter()
 
 #: A tracker killed mid-pause comes back paused if it is restarted within this
 #: long -- which covers every crash-and-restart, and nothing that looks like a
@@ -81,7 +91,12 @@ class Tracker:
                     "Model weights missing. Run `uv run deskwatch setup`."
                 )
             perception = Perception(
-                pose, objects, config.person_confidence, config.object_confidence
+                pose,
+                objects,
+                config.person_confidence,
+                config.object_confidence,
+                accelerator=config.accelerator,
+                cache_dir=data_dir / CACHE_DIR_NAME,
             )
         self.perception = perception
 
@@ -136,9 +151,22 @@ class Tracker:
         #: Set by a tick that found the lens covered or the room dark: there is
         #: nothing for the fast look to look at until a tick says otherwise.
         self._blind = False
-        self._person_seen_at = time.monotonic()
+        self._person_seen_at = _clock()
         self._live_fps = 0.0
 
+        #: The face and hand models: finer detail for the live view. Both are
+        #: optional -- a missing model file, or OpenVINO not being installed,
+        #: just means that detail is not there.
+        self.face: FaceReader | None = None
+        self.hands: HandReader | None = None
+        if self.live is not None:
+            face_model = resolve_weights(data_dir, config.face_model)
+            if config.live_face and face_model is not None:
+                self.face = FaceReader(face_model, data_dir / CACHE_DIR_NAME)
+            hand_model = resolve_weights(data_dir, config.hand_model)
+            if config.live_hands and hand_model is not None:
+                self.hands = HandReader(hand_model, data_dir / CACHE_DIR_NAME)
+        self._hands_at = float("-inf")
     # -- lifecycle ---------------------------------------------------------
 
     def run(self) -> None:
@@ -171,6 +199,10 @@ class Tracker:
             self._remember_pause(time.time())
 
         self.perception.load()
+        if self.face is not None and not self.face.load():
+            self.face = None
+        if self.hands is not None and not self.hands.load():
+            self.hands = None
         self.hotkey.start()
         self.publisher.start()
 
@@ -273,6 +305,9 @@ class Tracker:
         db.discard_commands(self.conn, "shutdown", now)
         self.capture.stop()
         self.hotkey.stop()
+        for reader in (self.face, self.hands):
+            if reader is not None:
+                reader.close()
         db.write_status(
             self.conn,
             state=None,
@@ -292,13 +327,13 @@ class Tracker:
     # -- the loop ----------------------------------------------------------
 
     def _loop(self) -> None:
-        # Paced on the monotonic clock. The wall clock can be set back, and a
+        # Paced on a clock that only runs forwards. The wall clock can be set back, and a
         # loop that waited for it to catch up would stop ticking -- no
         # recording, no pause, no status -- for as long as the change was big.
-        next_tick = time.monotonic()
+        next_tick = _clock()
         next_fast = next_tick
         while self.running:
-            elapsed = time.monotonic()
+            elapsed = _clock()
             if elapsed >= next_tick:
                 next_tick = max(elapsed + TICK_S, next_tick + TICK_S)
                 try:
@@ -309,7 +344,7 @@ class Tracker:
                 interval = self._fast_interval()
                 # The camera thread pulls no faster than anything reads.
                 self.capture.interval = min(cam.CAPTURE_INTERVAL_S, interval)
-                next_fast = time.monotonic() + interval
+                next_fast = _clock() + interval
                 continue
 
             fast = self.live is not None and not self.paused and not self._blind
@@ -331,7 +366,7 @@ class Tracker:
     def _fast_interval(self) -> float:
         """Seconds between fast looks, for how things stand right now."""
         cfg = self.config
-        if time.monotonic() - self._person_seen_at > EMPTY_AFTER_S:
+        if _clock() - self._person_seen_at > EMPTY_AFTER_S:
             rate = cfg.live_fps_empty
         elif self.publisher.viewers > 0:
             rate = cfg.live_fps
@@ -346,18 +381,51 @@ class Tracker:
             return
         started = time.perf_counter()
         people, postures = self.perception.pose(frame, self.config.live_imgsz)
+        face = self._read_details(now, frame, people)
         took = (time.perf_counter() - started) * 1000.0
         h, w = frame.shape[:2]
         del frame  # explicit: the frame does not outlive this look
-        self._publish(now, people, postures, w / h, took)
+        self._publish(now, people, postures, w / h, took, face)
 
-    def _publish(self, now: float, people, postures, aspect: float, took_ms: float) -> None:
+    def _read_details(self, now: float, frame, people):
+        """The face and hands of the person the live view follows.
+
+        Returns the face reading (or None). Hands are looked for less often --
+        they cost more and change less -- and handed straight to the live feed.
+        """
+        if self.face is None and self.hands is None:
+            return None
+        index = self.live.choose(people)
+        if index is None:
+            return None
+        person = people[index]
+        face = None
+        if self.face is not None:
+            face = self.face.read(frame, person.keypoints, now)
+            if not self.face.ready:
+                self.face = None  # it failed and switched itself off
+        if self.hands is not None:
+            every = 1.0 / max(self.config.live_hands_fps, 0.2)
+            if not 0 <= now - self._hands_at < every:
+                self._hands_at = now
+                box = (person.x1, person.y1, person.x2, person.y2)
+                self.live.saw_hands(now, self.hands.read(frame, person.keypoints, box))
+                if not self.hands.ready:
+                    self.hands = None
+        return face
+
+    def _publish(
+        self, now: float, people, postures, aspect: float, took_ms: float, face=None
+    ) -> None:
         if people:
-            self._person_seen_at = time.monotonic()
-        _, message = self.live.frame(now, people, postures, aspect, took_ms=took_ms)
+            self._person_seen_at = _clock()
+        _, message = self.live.frame(
+            now, people, postures, aspect, took_ms=took_ms, face=face
+        )
         message["activity"] = describe_activity(
             self.fsm.state, self.fsm.state_since, self._last_reading
         )
+        message["engine"] = getattr(self.perception, "backend", None)
         self._live_fps = message.get("fps", 0.0)
         self.publisher.offer(message)
 
@@ -483,7 +551,8 @@ class Tracker:
             h, w = frame.shape[:2]
             now = getattr(self, "_tick_now", None) or time.time()
             self.live.saw_objects(now, objects)
-            self._publish(now, people, postures, w / h, ms)
+            face = self._read_details(now, frame, people)
+            self._publish(now, people, postures, w / h, ms, face)
         del frame  # explicit: the frame does not outlive this tick
         return reading
 

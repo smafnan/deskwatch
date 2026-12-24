@@ -20,6 +20,7 @@ import pytest
 from deskwatch import camera, cli, db, paths, setup_cmd
 from deskwatch.activities import Activity
 from deskwatch.cli import build_parser, main
+from deskwatch.detector import OBJECT_WEIGHTS, POSE_WEIGHTS
 from deskwatch.observations import Reading
 from deskwatch.singleton import InstanceLock
 
@@ -55,7 +56,7 @@ def test_doctor_fails_when_models_are_missing(tmp_path, capsys):
 def _write_fake_models(tmp_path, monkeypatch):
     """Create files at the two model paths and pin them to their own hashes, so
     doctor's presence+hash check passes without the real 12 MB weights."""
-    for name in ("yolo11n-pose.pt", "yolo11n.pt"):
+    for name in (POSE_WEIGHTS, OBJECT_WEIGHTS):
         payload = f"fake {name}".encode()
         (tmp_path / name).write_bytes(payload)
         monkeypatch.setitem(
@@ -92,7 +93,7 @@ def test_doctor_warns_but_passes_without_zones(tmp_path, monkeypatch, capsys):
 
 def test_doctor_flags_a_tampered_model(tmp_path, monkeypatch, capsys):
     # File present but hash does not match the pin -> warning, still runnable.
-    for name in ("yolo11n-pose.pt", "yolo11n.pt"):
+    for name in (POSE_WEIGHTS, OBJECT_WEIGHTS):
         (tmp_path / name).write_bytes(b"not the real weights")
         monkeypatch.setitem(setup_cmd.WEIGHTS_SHA256, name, "0" * 64)
     rc = main(["--data-dir", str(tmp_path), "doctor", "--no-camera"])
