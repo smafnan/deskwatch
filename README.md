@@ -548,8 +548,9 @@ All three rows are the real tracker loop and the real models with a still photog
 standing in for the webcam, delivered thirty times a second the way a webcam delivers
 frames. A real webcam adds its own cost on top (reading and shrinking each picture), and
 its own delay before a picture exists at all; neither is in these figures. The one run
-with this laptop's real webcam (1920x1080, with its lens covered, so there was nobody to
-read) shows the size of that: 7–10% of one core instead of 4%, 15% with a Live page open,
+with this laptop's real webcam (1920x1080, at night, when the picture was black — a closed
+shutter or an unlit room, which DeskWatch cannot tell apart — so there was nobody to read)
+shows the size of that: 7–10% of one core instead of 4%, 15% with a Live page open,
 445–525 MB of memory instead of 300, and 23–24 ms for the once-a-second look. The rows
 with someone in view have not been measured on a real webcam yet. On a computer
 without an Intel AI chip or Intel graphics the models run on the processor and cost more:
