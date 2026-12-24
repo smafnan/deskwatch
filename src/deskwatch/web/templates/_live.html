@@ -3,9 +3,10 @@
 
   {% if not live.calibrated %}
   <div class="banner">
-    <b>Draw your zones.</b> Without them only <i>away</i>, <i>moving about</i> and
-    <i>on phone</i> can be detected &mdash; no sleeping, no desk, no praying, no cooking.
-    Run <code>uv run deskwatch stop</code>, then <code>uv run deskwatch calibrate</code>,
+    <b>No zones are drawn.</b> Sitting in front of the camera is counted as being at
+    your desk, and your head, hands and phone are followed on the Live page. To tell bed,
+    couch, kitchen or prayer mat apart, draw them:
+    run <code>uv run deskwatch stop</code>, then <code>uv run deskwatch calibrate</code>,
     then <code>uv run deskwatch start</code>.
   </div>
   {% endif %}
@@ -15,6 +16,11 @@
     <b>Tracker is not running.</b> This time shows as <i>tracker off</i>, not as away.
     Start it with <code>uv run deskwatch start</code>.
   </div>
+  {% elif not live.responsive %}
+  <div class="banner">
+    <b>The tracker is not responding.</b> It may be starting or restarting; this
+    page updates by itself.
+  </div>
   {% elif live.camera == 'disconnected' %}
   <div class="banner bad">
     <b>Camera disconnected.</b> Retrying. Nothing is being recorded as away meanwhile.
@@ -23,16 +29,18 @@
 
   <div class="panel">
     <div class="live">
-      <span class="dot big" style="background: {{ live.color }}"></span>
+      {# A camera light, not a colour code: filled while the camera is in use,
+         empty when it is not. #}
+      <span class="light{{ ' on' if live.watching }}" aria-hidden="true"></span>
       <div>
         <div class="state">{{ live.label }}</div>
         <div class="since">
-          {% if live.since %}since {{ live.since }} &middot; {{ live.duration }}{% else %}&mdash;{% endif %}
+          {% if live.since %}since {{ live.since }}, {{ live.duration }}{% endif %}
         </div>
         {% if live.confirming and live.raw %}
         {# The camera and the committed state disagree: the dwell window has not
            decided yet. Say so rather than showing a state we have not committed. #}
-        <div class="confirming">Now seeing: {{ live.raw_label }} &mdash; confirming&hellip;</div>
+        <div class="confirming">Now seeing: {{ live.raw_label }}. Confirming&hellip;</div>
         {% endif %}
       </div>
 
@@ -40,21 +48,23 @@
 
       {# The stable id matters: this fragment is replaced every 2 s, and htmx
          restores keyboard focus after a swap only to an element with an id. #}
+      {% if live.responsive %}
       <form hx-post="/command/{{ 'resume' if live.paused else 'pause' }}"
             hx-target="#live" hx-swap="outerHTML">
         <button type="submit" id="pause-toggle" class="{{ 'primary' if live.paused }}">
           {{ 'Resume' if live.paused else 'Pause' }}
         </button>
       </form>
+      {% endif %}
     </div>
 
     {% if not live.stale and not live.paused and live.reason %}
     <div class="why">
-      <b>Why:</b> {{ live.reason }}
-      &middot; {{ (live.confidence * 100)|round|int }}% sure
-      {% if live.posture and live.posture != '-' %}&middot; posture: {{ live.posture }}{% endif %}
-      {% if live.zones %}&middot; zone: {{ live.zones }}{% endif %}
-      {% if live.objects %}&middot; sees: {{ live.objects }}{% endif %}
+      <b>Why:</b> {{ live.reason }},
+      {{ (live.confidence * 100)|round|int }}% sure{% if live.posture and live.posture != '-' %},
+      posture: {{ live.posture }}{% endif %}{% if live.zones %},
+      zone: {{ live.zones }}{% endif %}{% if live.objects %},
+      sees: {{ live.objects }}{% endif %}
     </div>
     {% endif %}
 

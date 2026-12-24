@@ -7,7 +7,10 @@ that `doctor` depends on -- a probe that really tries, and always lets go.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 
+import numpy as np
 import pytest
 
 from deskwatch import camera
@@ -88,3 +91,87 @@ def test_the_camera_help_is_for_the_os_you_are_on(monkeypatch, platform, expecte
     assert expected in text
     if platform != "darwin":
         assert "System Settings" not in text
+
+
+# --------------------------------------------------------------------------
+# A camera that is slow to open, and a pause that arrives meanwhile
+# --------------------------------------------------------------------------
+
+
+class SlowCamera:
+    """A device whose open() outlasts the time stop() is prepared to wait."""
+
+    def __init__(self, open_takes: float) -> None:
+        self.open_takes = open_takes
+        self.is_open = False
+        self.opening = 0
+        self.most_at_once = 0
+        self._lock = threading.Lock()
+
+    def open(self) -> bool:
+        with self._lock:
+            self.opening += 1
+            self.most_at_once = max(self.most_at_once, self.opening)
+        time.sleep(self.open_takes)
+        self.is_open = True
+        with self._lock:
+            self.opening -= 1
+        return True
+
+    def read(self):
+        return np.zeros((4, 4, 3), dtype=np.uint8) if self.is_open else None
+
+    def release(self) -> None:
+        self.is_open = False
+
+
+def _capture_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "capture"]
+
+
+def _wait_until(condition, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+def test_a_pause_during_a_slow_open_still_ends_with_the_camera_released():
+    """Regression: stop() gave up waiting after a few seconds and reported
+    "released". The open() then finished, and the camera stayed on -- while the
+    dashboard said paused."""
+    slow = SlowCamera(open_takes=0.6)
+    capture = camera.CaptureThread(slow)
+    capture.STOP_JOIN_S = 0.1
+    capture.start()
+    time.sleep(0.05)
+
+    capture.stop()  # returns while open() is still running
+    assert capture.status == camera.CAMERA_RELEASED
+
+    assert _wait_until(lambda: not _capture_threads()), "the capture thread must end"
+    assert slow.is_open is False, "the device was opened after the pause and left on"
+    assert capture.status == camera.CAMERA_RELEASED, "a stopped thread must not say ok"
+    assert capture.queue.empty()
+
+
+def test_resuming_during_a_slow_open_never_puts_two_threads_on_the_camera():
+    slow = SlowCamera(open_takes=0.5)
+    capture = camera.CaptureThread(slow)
+    capture.STOP_JOIN_S = 0.1
+    capture.start()
+    time.sleep(0.05)
+    capture.stop()
+    capture.start()  # resumed while the first open() is still in progress
+
+    try:
+        assert _wait_until(lambda: capture.status == camera.CAMERA_OK)
+        assert slow.is_open is True
+        assert slow.most_at_once == 1, "two threads opened the device at once"
+        assert len(_capture_threads()) == 1
+    finally:
+        capture.stop()
+    assert _wait_until(lambda: not _capture_threads())
+    assert slow.is_open is False

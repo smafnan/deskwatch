@@ -127,3 +127,26 @@ def test_the_snapshot_is_taken_at_the_trackers_capture_size(monkeypatch):
 
     assert calibrate._snapshot(2, config) is None
     assert seen == {"index": 2, "width": 640, "height": 480, "released": True}
+
+
+def test_the_zone_drawing_page_script_is_valid_javascript(ctx, tmp_path):
+    """The page's script lives inside a Python string, where a slip is invisible
+    until someone opens calibration and nothing can be clicked."""
+    import re
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("needs node to parse the script")
+    client = ctx[0] if isinstance(ctx, tuple) else ctx
+    html = client.get("/zones/0").text
+    scripts = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+    assert len(scripts) == 1
+    assert "savemsg" in scripts[0] and "confirmedEmpty" in scripts[0]
+    assert 'id="savemsg"' in html
+    path = tmp_path / "zones.js"
+    path.write_text(scripts[0], encoding="utf-8")
+    done = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+

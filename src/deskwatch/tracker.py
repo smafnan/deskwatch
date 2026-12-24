@@ -1,11 +1,22 @@
 """The tracker process: capture -> perceive -> classify -> FSM -> SQLite.
 
-The loop ticks once a second, always. Everything that could block (capture,
-hotkey) lives on its own thread; the loop itself only ever does bounded work.
+Two rhythms share one loop:
+
+  * The **tick**, once a second, always. It looks for people and objects at
+    full size, decides the activity, steps the state machine and writes the
+    record. Everything that is stored as "what you were doing" comes from here.
+  * The **fast look**, several times a second in between. It looks for people
+    only, on a smaller picture, and feeds the live view: where the head points,
+    what the hands are doing. Its finished runs ("looked left for 3 s") are
+    stored at the next tick.
+
+Everything that could block (capture, hotkey, sending the live feed) lives on
+its own thread; the loop itself only ever does bounded work.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import signal
 import threading
@@ -14,10 +25,12 @@ from pathlib import Path
 
 from . import camera as cam
 from . import db
-from .config import HEARTBEAT_S, TICK_S, Config
+from .activities import Activity
+from .config import HEARTBEAT_S, NO_DATA_GAP_S, TICK_S, Config
 from .detector import Perception, resolve_weights
-from .fsm import Control, FsmState, Segment, flush, step
+from .fsm import Control, FsmState, PauseReason, Segment, flush, forget, step
 from .hotkey import HotkeyListener, NullHotkey
+from .livefeed import LiveFeed, NullPublisher, Publisher, describe_activity
 from .observations import Observer, frame_stats, motion_energy
 from .rollups import format_clock, format_duration
 
@@ -28,6 +41,16 @@ log = logging.getLogger(__name__)
 #: new day. See Tracker._was_paused_when_killed.
 PAUSE_SURVIVES_RESTART_S = 600
 
+#: The system clock jumping back by more than this is a clock change (someone
+#: set it, or a large time-sync correction), not jitter. What was in progress
+#: is closed where it was last observed and recording starts over on the new
+#: clock -- a segment cannot end before it began.
+CLOCK_STEP_BACK_S = 5.0
+
+#: With nobody in view for this long, the fast look slows right down: an empty
+#: room does not need watching twelve times a second.
+EMPTY_AFTER_S = 5.0
+
 
 class Tracker:
     def __init__(
@@ -37,6 +60,7 @@ class Tracker:
         source=None,
         perception=None,
         hotkey=None,
+        publisher=None,
     ) -> None:
         self.data_dir = data_dir
         self.config = config
@@ -74,9 +98,10 @@ class Tracker:
         self.fsm = FsmState()
         self.paused = False
         self.running = True
-        #: Commands queued before this moment were meant for an earlier
-        #: tracker. See _handle_commands.
-        self._started_at = time.time()
+        #: Commands already queued when this tracker started were meant for an
+        #: earlier one: a Pause clicked while DeskWatch was off, a shutdown that
+        #: outlived the tracker it was sent to. See _handle_commands.
+        self._commands_after = db.last_command_id(self.conn)
 
         #: Set by the hotkey thread, consumed by the tick loop. The hotkey
         #: callback must never touch self.conn: sqlite3 connections are bound to
@@ -85,12 +110,34 @@ class Tracker:
         self._hotkey_toggle = threading.Event()
 
         self._prev_small = None
-        self._last_heartbeat = 0.0
+        self._last_heartbeat: float | None = None
         self._last_write = time.time()
         self._fps = 0.0
         self._infer_ms = 0.0
         self._last_tick_at: float | None = None
         self.frame_timeout = TICK_S
+
+        #: The fast look between ticks. It needs a perception that can look
+        #: for people on their own; one that can only do everything at once
+        #: (the test doubles) gets the once-a-second tracker, as before.
+        self.live = (
+            LiveFeed()
+            if config.live_enabled and hasattr(self.perception, "pose")
+            else None
+        )
+        if publisher is None:
+            publisher = (
+                Publisher(config.web_host, config.web_port, db.live_key(self.conn))
+                if self.live is not None
+                else NullPublisher()
+            )
+        self.publisher = publisher
+        self._last_reading = None
+        #: Set by a tick that found the lens covered or the room dark: there is
+        #: nothing for the fast look to look at until a tick says otherwise.
+        self._blind = False
+        self._person_seen_at = time.monotonic()
+        self._live_fps = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -107,20 +154,27 @@ class Tracker:
         rec = db.recover_open_segment(self.conn)
         if rec.closed_segment:
             log.warning(
-                "recovered an orphaned %s segment, closed at the last heartbeat (%s)",
-                rec.closed_segment.state.value,
+                "recovered an orphaned segment, closed at the last heartbeat (%s)",
                 format_clock(rec.closed_segment.end_utc),
             )
         db.prune(self.conn, time.time())
-
-        self.perception.load()
-        self.hotkey.start()
 
         if resume_paused:
             # You paused it, and then the tracker died without being asked to
             # stop. Coming back with the camera on would undo your pause behind
             # your back, so it comes back paused and says so.
+            #
+            # Written down again before anything else can fail: recovery has
+            # just cleared the marker this was read from, and a restart that
+            # dies while loading the models must not forget the pause.
             self.paused = True
+            self._remember_pause(time.time())
+
+        self.perception.load()
+        self.hotkey.start()
+        self.publisher.start()
+
+        if resume_paused:
             log.warning(
                 "the tracker was paused when it was last killed; staying paused. "
                 "Resume from the dashboard or with `deskwatch resume`."
@@ -145,9 +199,9 @@ class Tracker:
         )
         if not zones:
             log.warning(
-                "no zones drawn: without them only away, moving about and "
-                "on-phone can be detected -- no sleeping, no desk, no cooking. "
-                "Run `uv run deskwatch calibrate`."
+                "no zones drawn: sitting in front of the camera counts as being "
+                "at the desk; sleeping, cooking and the like need zones. "
+                "Run `uv run deskwatch calibrate` to draw them."
             )
 
         try:
@@ -174,15 +228,46 @@ class Tracker:
             and time.time() - row["updated_utc"] <= PAUSE_SURVIVES_RESTART_S
         )
 
+    def _remember_pause(self, now: float) -> None:
+        """Leave the status row saying "paused, and not shut down"."""
+        db.write_status(
+            self.conn,
+            state=Activity.PAUSED,
+            paused_reason=PauseReason.MANUAL,
+            state_since_utc=now,
+            reading=None,
+            open_segment_start_utc=now,
+            pending=None,
+            camera_status=cam.CAMERA_RELEASED,
+            fps=0.0,
+            paused=True,
+            now=now,
+        )
+
     def _signal(self, signum, frame) -> None:
         log.info("signal %s received, shutting down", signum)
         self.running = False
 
-    def _shutdown(self) -> None:
-        now = time.time()
-        self.fsm, segments = flush(self.fsm, now)
+    def _close_open(self, at: float) -> None:
+        """Store what the machine is holding, ending at `at`, and start it over."""
+        self.fsm, segments = flush(self.fsm, at)
         for seg in segments:
             self._store(seg)
+        self.fsm = FsmState()
+
+    def _shutdown(self) -> None:
+        now = time.time()
+        # What is in progress ends where the observations ended. On an ordinary
+        # stop that is now; with a camera that has been gone for a while it is
+        # the last frame, not the moment someone pressed stop.
+        last = self.fsm.last_tick_utc
+        ended = now if last is None else min(now, last + TICK_S)
+        self._close_open(ended)
+        self._stop_watching(ended)
+        self._store_moments()
+        if self.live is not None:
+            self.publisher.offer(self.live.status_message(now, cam.TRACKER_STOPPED, self.paused))
+        self.publisher.stop()
         # We are stopping, whichever way we were asked. A shutdown request
         # that lost the race to a signal must not be left lying in the queue.
         db.discard_commands(self.conn, "shutdown", now)
@@ -196,7 +281,7 @@ class Tracker:
             reading=None,
             open_segment_start_utc=None,
             pending=None,
-            camera_status=cam.CAMERA_RELEASED,
+            camera_status=cam.TRACKER_STOPPED,
             fps=0.0,
             paused=self.paused,
             now=now,
@@ -207,18 +292,86 @@ class Tracker:
     # -- the loop ----------------------------------------------------------
 
     def _loop(self) -> None:
-        next_tick = time.time()
+        # Paced on the monotonic clock. The wall clock can be set back, and a
+        # loop that waited for it to catch up would stop ticking -- no
+        # recording, no pause, no status -- for as long as the change was big.
+        next_tick = time.monotonic()
+        next_fast = next_tick
         while self.running:
-            now = time.time()
-            if now < next_tick:
-                time.sleep(min(next_tick - now, TICK_S))
+            elapsed = time.monotonic()
+            if elapsed >= next_tick:
+                next_tick = max(elapsed + TICK_S, next_tick + TICK_S)
+                try:
+                    self._tick(time.time())
+                except Exception:
+                    log.exception("tracker tick failed")
+                    raise  # let the supervisor restart us; never fail silently
+                interval = self._fast_interval()
+                # The camera thread pulls no faster than anything reads.
+                self.capture.interval = min(cam.CAPTURE_INTERVAL_S, interval)
+                next_fast = time.monotonic() + interval
                 continue
-            next_tick = max(now + TICK_S, next_tick + TICK_S)
-            try:
-                self._tick(now)
-            except Exception:
-                log.exception("tracker tick failed")
-                raise  # let the supervisor restart us; never fail silently
+
+            fast = self.live is not None and not self.paused and not self._blind
+            if fast and elapsed >= next_fast:
+                interval = self._fast_interval()
+                next_fast = elapsed + interval
+                # The tick is due any moment and looks at everything anyway.
+                if next_tick - elapsed > interval / 2:
+                    try:
+                        self._fast_look(time.time(), min(interval, next_tick - elapsed))
+                    except Exception:
+                        log.exception("tracker fast look failed")
+                        raise
+                continue
+
+            wake = min(next_tick, next_fast) if fast else next_tick
+            time.sleep(max(0.0, min(wake - elapsed, TICK_S)))
+
+    def _fast_interval(self) -> float:
+        """Seconds between fast looks, for how things stand right now."""
+        cfg = self.config
+        if time.monotonic() - self._person_seen_at > EMPTY_AFTER_S:
+            rate = cfg.live_fps_empty
+        elif self.publisher.viewers > 0:
+            rate = cfg.live_fps
+        else:
+            rate = cfg.live_fps_background
+        return 1.0 / max(rate, 0.5)
+
+    def _fast_look(self, now: float, wait: float) -> None:
+        """Between ticks: people only, on a smaller picture, for the live view."""
+        frame = self.capture.latest(timeout=wait)
+        if frame is None:
+            return
+        started = time.perf_counter()
+        people, postures = self.perception.pose(frame, self.config.live_imgsz)
+        took = (time.perf_counter() - started) * 1000.0
+        h, w = frame.shape[:2]
+        del frame  # explicit: the frame does not outlive this look
+        self._publish(now, people, postures, w / h, took)
+
+    def _publish(self, now: float, people, postures, aspect: float, took_ms: float) -> None:
+        if people:
+            self._person_seen_at = time.monotonic()
+        _, message = self.live.frame(now, people, postures, aspect, took_ms=took_ms)
+        message["activity"] = describe_activity(
+            self.fsm.state, self.fsm.state_since, self._last_reading
+        )
+        self._live_fps = message.get("fps", 0.0)
+        self.publisher.offer(message)
+
+    def _stop_watching(self, at: float) -> None:
+        """Nothing is being looked at any more: close the live runs at `at`."""
+        if self.live is not None:
+            self.live.stop(at)
+
+    def _store_moments(self) -> None:
+        if self.live is None:
+            return
+        runs = self.live.drain()
+        if runs:
+            db.insert_moments(self.conn, runs)
 
     def _tick(self, now: float) -> None:
         if self._last_tick_at is not None and now > self._last_tick_at:
@@ -226,12 +379,43 @@ class Tracker:
             self._fps = inst if self._fps == 0 else 0.8 * self._fps + 0.2 * inst
         self._last_tick_at = now
 
+        last = self.fsm.last_tick_utc
+        if last is not None and last - now > CLOCK_STEP_BACK_S:
+            log.warning(
+                "the system clock went back by %.0f s; closing what was in "
+                "progress where it was last observed",
+                last - now,
+            )
+            self._close_open(last)
+            self._stop_watching(last)
+            self._last_heartbeat = None
+
         self._handle_commands(now)
 
+        self._tick_now = now
         reading = self._observe()
+        self._last_reading = reading
+        self._blind = reading is not None and reading.observation in (
+            Control.COVERED,
+            Activity.UNOBSERVED,
+        )
+        if self.live is not None and (reading is None or self.paused or self._blind):
+            # No picture to read: paused, no camera, lens covered, or dark.
+            self._stop_watching(now)
+            status = cam.CAMERA_RELEASED if self.paused else self.capture.status
+            if self._blind:
+                status = "covered" if reading.observation is Control.COVERED else "dark"
+            self.publisher.offer(self.live.status_message(now, status, self.paused))
+        self._store_moments()
         if reading is None:
             # No camera, so no honest observation. Do not tick the FSM and do not
             # heartbeat: the span must render as "tracker off", never as "away".
+            last = self.fsm.last_tick_utc
+            if last is not None and now - last > NO_DATA_GAP_S:
+                # Blind for longer than a gap. Whatever was in progress ended
+                # with the last frame; leaving it open would credit the whole
+                # outage to it the moment the tracker is stopped.
+                self._close_open(last)
             self._write_status(now, None)
             return
 
@@ -243,22 +427,29 @@ class Tracker:
 
         self._write_status(now, reading)
 
-        if now - self._last_heartbeat >= HEARTBEAT_S:
+        beat = self._last_heartbeat
+        if beat is None or not 0 <= now - beat < HEARTBEAT_S:
             db.write_heartbeat(
                 self.conn, now, self._fps, self.capture.queue.qsize(), now - self._last_write
             )
             self._last_heartbeat = now
+            # The log says how the tracker is doing, never what you were doing:
+            # "Delete" in the dashboard has to be able to mean it. The activity
+            # detail is there for debugging, at DEBUG (DESKWATCH_LOG_LEVEL).
             log.info(
-                "heartbeat state=%s saw=%s (%.0f%%) posture=%s zones=%s "
-                "fps=%.2f inference=%.0fms camera=%s",
+                "heartbeat fps=%.2f live=%.1f inference=%.0fms camera=%s",
+                self._fps,
+                self._live_fps,
+                self._infer_ms,
+                self.capture.status,
+            )
+            log.debug(
+                "heartbeat detail state=%s saw=%s (%.0f%%) posture=%s zones=%s",
                 self.fsm.state.value if self.fsm.state else "-",
                 reading.observation.value,
                 reading.confidence * 100,
                 reading.posture,
                 "/".join(reading.zones) or "-",
-                self._fps,
-                self._infer_ms,
-                self.capture.status,
             )
 
     def _observe(self):
@@ -283,6 +474,16 @@ class Tracker:
 
         ms = (time.time() - started) * 1000.0
         self._infer_ms = ms if self._infer_ms == 0 else 0.8 * self._infer_ms + 0.2 * ms
+        if self.live is not None and reading.observation not in (
+            Control.COVERED,
+            Activity.UNOBSERVED,
+        ):
+            # The tick's frame is a live frame too, and the only one that
+            # knows what objects are about.
+            h, w = frame.shape[:2]
+            now = getattr(self, "_tick_now", None) or time.time()
+            self.live.saw_objects(now, objects)
+            self._publish(now, people, postures, w / h, ms)
         del frame  # explicit: the frame does not outlive this tick
         return reading
 
@@ -291,7 +492,7 @@ class Tracker:
     def _store(self, seg: Segment) -> None:
         db.insert_segment(self.conn, seg)
         self._last_write = time.time()
-        log.info(
+        log.debug(
             "segment %s %s-%s (%s, %.0f%% sure)%s",
             seg.state.value,
             format_clock(seg.start_utc),
@@ -322,39 +523,69 @@ class Tracker:
         if self._hotkey_toggle.is_set():
             self._hotkey_toggle.clear()
             log.info("command: toggle_pause (hotkey)")
-            self.set_paused(not self.paused)
+            self.set_paused(not self.paused, now)
         for row in db.take_commands(self.conn, now):
             command = row["command"]
-            log.info("command: %s %s", command, row["argument"] or "")
+            if row["id"] <= self._commands_after:
+                # Queued before this process started, so addressed to a tracker
+                # that is already gone. Obeying a leftover shutdown would make
+                # every start exit at once; obeying a leftover Pause would
+                # switch tracking off days after someone clicked it; and a
+                # leftover "forget" would delete what has been recorded since.
+                log.info("ignoring a %s command from before this start", command)
+                continue
+            log.info("command: %s", command)
             if command == "pause":
-                self.set_paused(True)
+                self.set_paused(True, now)
             elif command == "resume":
-                self.set_paused(False)
+                self.set_paused(False, now)
             elif command == "toggle_pause":
-                self.set_paused(not self.paused)
+                self.set_paused(not self.paused, now)
             elif command == "shutdown":
                 # How the supervisor (and `deskwatch stop`) ask for a clean
-                # exit where no signal can reach us. A shutdown queued before
-                # this process started was addressed to a tracker that is
-                # already gone -- obeying it would make every start exit at
-                # once.
-                if row["created_utc"] >= self._started_at:
-                    self.running = False
-                else:
-                    log.info("ignoring a stale shutdown command")
+                # exit where no signal can reach us.
+                self.running = False
+            elif command == db.FORGET:
+                self._forget(row["argument"], now)
+            elif command == "recentre":
+                # "The way I am facing now is my screen."
+                if self.live is not None:
+                    self.live.recentre()
             else:
                 log.warning("unknown command: %s", command)
+
+    def _forget(self, argument: str | None, now: float) -> None:
+        """The user deleted a span (or everything) in the dashboard.
+
+        The deletion is repeated here first: a segment this tracker stored in
+        the instant between the dashboard's delete and this command would
+        otherwise survive it. Then the two segments that exist only in memory
+        are clipped the same way.
+        """
+        if argument:
+            start, end = (float(v) for v in json.loads(argument))
+            db.delete_range(self.conn, start, end, notify=False)
+        else:
+            start, end = float("-inf"), float("inf")
+            db.delete_all(self.conn, notify=False)
+        self.fsm, keep = forget(self.fsm, start, end, now)
+        for seg in keep:
+            self._store(seg)
+        if self.live is not None:
+            self.live.forget(start, end, now)
+        self.publisher.forget(start, end, now)
 
     def toggle_pause(self) -> None:
         """Called from the hotkey thread. Thread-safe: touches no SQLite."""
         self._hotkey_toggle.set()
 
-    def set_paused(self, paused: bool) -> None:
+    def set_paused(self, paused: bool, now: float | None = None) -> None:
         if paused == self.paused:
             return
         self.paused = paused
         if paused:
             self.capture.stop()  # release the device so other apps can have it
+            self._stop_watching(time.time() if now is None else now)
             self.observer.reset()
             self._prev_small = None
             log.info("paused: camera released")

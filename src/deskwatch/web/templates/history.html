@@ -3,34 +3,66 @@
 {% block title %}History &middot; DeskWatch{% endblock %}
 
 {% block content %}
-  <div class="row" style="margin-bottom:20px">
+  <div class="row head">
     <h1>History</h1>
-    <span style="flex:1"></span>
+    <span class="grow"></span>
     <form method="get" action="/history" class="row">
-      <input type="date" name="day" value="{{ day }}">
-      <button type="submit">Show week</button>
+      <label class="sr-only" for="hist-day">The last day to show</label>
+      <input type="date" id="hist-day" name="day" value="{{ day }}">
+      <label class="sr-only" for="hist-days">How many days</label>
+      <select id="hist-days" name="days">
+        {% for n in ranges %}
+        <option value="{{ n }}" {{ 'selected' if n == days }}>{{ n }} days</option>
+        {% endfor %}
+      </select>
+      <button type="submit">Show</button>
     </form>
   </div>
 
   <div class="panel">
-    <h2>Seven days to {{ day }}</h2>
-    <table>
-      <thead>
-        <tr><th>Day</th><th>Productive</th><th>Neutral</th><th>Wasted</th>
-            <th>Most of the day</th><th></th></tr>
-      </thead>
-      <tbody>
-        {% for r in week %}
-        <tr>
-          <td>{{ r.day.strftime('%a %d %b') }}</td>
-          <td style="color: var(--green)">{{ r.productive }}</td>
-          <td style="color: var(--amber)">{{ r.neutral }}</td>
-          <td style="color: var(--red)">{{ r.wasted }}</td>
-          <td class="muted">{{ r.top or '&mdash;' }}</td>
-          <td><a href="/day/{{ r.day }}">open</a></td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
+    <h2>{{ days }} days up to {{ day.strftime('%a %d %b %Y') }}</h2>
+    <div class="scroll">
+      <table class="history">
+        <thead>
+          <tr>
+            <th>Day</th>
+            {# The little bar is each day's split, drawn against a full day, so
+               a short bar is a day that was mostly not recorded. The three
+               columns after it are the same numbers as text. #}
+            <th class="barcol"><span class="sr-only">Split</span></th>
+            <th data-counts="productive"><span class="dot" aria-hidden="true"></span>Productive</th>
+            <th data-counts="neutral"><span class="dot" aria-hidden="true"></span>Neutral</th>
+            <th data-counts="wasted"><span class="dot" aria-hidden="true"></span>Wasted</th>
+            <th class="wide">Most of the day</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td><a href="/day/{{ r.day }}">{{ r.day.strftime('%a %d %b') }}</a></td>
+            <td class="barcol">
+              <span class="daybar" aria-hidden="true">
+                {%- for name in ['productive', 'neutral', 'wasted'] -%}
+                {%- if r[name ~ '_s'] > 0 %}<i data-counts="{{ name }}" style="width:{{ r[name ~ '_pct'] }}%"></i>{% endif -%}
+                {%- endfor -%}
+              </span>
+            </td>
+            {% if r.empty %}
+            <td class="muted" colspan="3">Nothing recorded</td>
+            {% else %}
+            <td>{{ r.productive }}</td>
+            <td>{{ r.neutral }}</td>
+            <td>{{ r.wasted }}</td>
+            {% endif %}
+            <td class="muted wide">{% if r.top %}{{ r.top }}{% else %}&mdash;{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="row pager">
+      <a class="btn" href="/history?day={{ earlier }}&amp;days={{ days }}">&larr; Earlier</a>
+      {% if later %}<a class="btn" href="/history?day={{ later }}&amp;days={{ days }}">Later &rarr;</a>{% endif %}
+    </p>
   </div>
 {% endblock %}

@@ -9,6 +9,7 @@ Nothing here ever stores a frame, an image or anything derived from one.
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ from pathlib import Path
 from .activities import DEFAULT_MAPPING, Activity
 from .fsm import PauseReason, Segment
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAPPINGS = ("productive", "neutral", "wasted", "unknown")
 
 #: Rolling retention for operational tables. Segments are never pruned -- they
@@ -25,6 +26,10 @@ MAPPINGS = ("productive", "neutral", "wasted", "unknown")
 #: pruning they grow by ~1,440 rows a day forever.
 HEARTBEAT_RETENTION_S = 90 * 24 * 3600
 COMMAND_RETENTION_S = 7 * 24 * 3600
+#: Moments are the fine detail -- every look, every phone pick-up, to the
+#: second. They are kept for a season and then dropped; the activity segments,
+#: which are the long-term record, stay.
+MOMENT_RETENTION_S = 90 * 24 * 3600
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
@@ -89,6 +94,27 @@ CREATE TABLE IF NOT EXISTS heartbeat (
     queue_depth      INTEGER,
     last_write_age_s REAL
 );
+
+-- The fine detail: runs of "this was true from then to then". track 'gaze'
+-- says where the person was looking and tiles the watched time without gaps,
+-- so every second belongs to exactly one row; track 'action' says what else
+-- was going on (phone in hand, hand at face) and may overlap.
+CREATE TABLE IF NOT EXISTS moments (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_utc REAL NOT NULL,
+    end_utc   REAL NOT NULL,
+    track     TEXT NOT NULL,
+    kind      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_moments_start ON moments(start_utc);
+CREATE INDEX IF NOT EXISTS idx_moments_end   ON moments(end_utc);
+
+-- Small facts the processes share. Today: the key the tracker proves itself
+-- to the dashboard with when it sends the live feed.
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -98,14 +124,21 @@ def connect(path: Path | str) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
+    # Deleting is a promise, so deleted rows are overwritten with zeros instead
+    # of being left readable in the file until something happens to reuse them.
+    conn.execute("PRAGMA secure_delete=ON")
     return conn
 
 
+def _add_moments(conn: sqlite3.Connection) -> None:
+    """2 -> 3: the `moments` and `meta` tables. Both are CREATE ... IF NOT
+    EXISTS in the schema above, which init_db has already run, so there is
+    nothing left to do here but record that the step was taken."""
+
+
 #: version N -> function that upgrades the schema from N to N+1, run inside a
-#: transaction by init_db. There are no historical versions in the wild yet, so
-#: the table is empty -- but the machinery exists, so schema 3 is an entry here
-#: rather than an ad-hoc script.
-MIGRATIONS: dict[int, callable] = {}
+#: transaction by init_db.
+MIGRATIONS: dict[int, callable] = {2: _add_moments}
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -246,13 +279,19 @@ def activity_map(conn: sqlite3.Connection) -> dict[str, str]:
 
 
 def set_mapping(conn: sqlite3.Connection, activity: str, mapping: str) -> None:
-    if mapping not in MAPPINGS:
-        raise ValueError(f"bad mapping: {mapping}")
+    set_mappings(conn, {activity: mapping})
+
+
+def set_mappings(conn: sqlite3.Connection, mappings: dict[str, str]) -> None:
+    """Several at once, all or none."""
+    for mapping in mappings.values():
+        if mapping not in MAPPINGS:
+            raise ValueError(f"bad mapping: {mapping}")
     with _tx(conn):
-        conn.execute(
+        conn.executemany(
             "INSERT INTO activity_map(activity, mapping) VALUES (?,?)"
             " ON CONFLICT(activity) DO UPDATE SET mapping = excluded.mapping",
-            (activity, mapping),
+            list(mappings.items()),
         )
 
 
@@ -336,6 +375,19 @@ def push_command(
             (command, argument, time.time()),
         )
         return int(cur.lastrowid)
+
+
+def last_command_id(conn: sqlite3.Connection) -> int:
+    """The id of the newest command ever queued, consumed or not (0 if none).
+
+    A tracker notes this when it starts: anything at or below it was meant for
+    an earlier tracker. Queue order, not timestamps, because the wall clock can
+    be set back and a real click must never look like a leftover.
+    """
+    row = conn.execute(
+        "SELECT seq FROM sqlite_sequence WHERE name = 'commands'"
+    ).fetchone()
+    return int(row["seq"]) if row else 0
 
 
 def take_commands(conn: sqlite3.Connection, now: float) -> list[sqlite3.Row]:
@@ -478,7 +530,46 @@ def _exists(conn: sqlite3.Connection, seg: Segment) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def delete_range(conn: sqlite3.Connection, start_utc: float, end_utc: float) -> int:
+#: Queued by the delete functions for a running tracker: it holds a pending
+#: segment and the one in progress in memory, and would otherwise write them
+#: back, with their old start times, after the deletion.
+FORGET = "forget"
+
+
+def _forget_in_status(
+    conn: sqlite3.Connection, start_utc: float, end_utc: float
+) -> None:
+    """Clip the pending segment carried in the status row.
+
+    Crash recovery re-inserts it on the next start, so it has to honour the
+    deletion too. (The open segment needs nothing here: recovery closes it at
+    the last heartbeat, and the heartbeats in the span are deleted with it.)
+    """
+    row = conn.execute("SELECT pending_segment FROM status WHERE id = 1").fetchone()
+    if row is None or not row["pending_segment"]:
+        return
+    p = json.loads(row["pending_segment"])
+    if p["end_utc"] <= start_utc or p["start_utc"] >= end_utc:
+        return
+    if p["start_utc"] < start_utc:
+        p["end_utc"] = start_utc
+    elif p["end_utc"] > end_utc:
+        p["start_utc"] = end_utc
+    else:
+        p = None
+    conn.execute(
+        "UPDATE status SET pending_segment = ? WHERE id = 1",
+        (json.dumps(p) if p else None,),
+    )
+
+
+def delete_range(
+    conn: sqlite3.Connection,
+    start_utc: float,
+    end_utc: float,
+    *,
+    notify: bool = True,
+) -> int:
     """Remove every trace of activity inside [start_utc, end_utc).
 
     "Delete this day" is a privacy promise, so it must hold for segments that
@@ -486,6 +577,10 @@ def delete_range(conn: sqlite3.Connection, start_utc: float, end_utc: float) -> 
     segment that began yesterday 23:00 must lose its tail, not survive intact.
     Segments straddling a boundary are clipped; a segment spanning the whole
     range is split in two. Returns the number of segments affected.
+
+    `notify` queues a FORGET for the tracker, in the same transaction, so that
+    what it still holds in memory is clipped as well. The tracker itself passes
+    False when it repeats the deletion on receiving one.
     """
     with _tx(conn):
         affected = 0
@@ -545,14 +640,131 @@ def delete_range(conn: sqlite3.Connection, start_utc: float, end_utc: float) -> 
             "DELETE FROM heartbeat WHERE ts_utc >= ? AND ts_utc < ?",
             (start_utc, end_utc),
         )
+        _delete_moments(conn, start_utc, end_utc)
+        _forget_in_status(conn, start_utc, end_utc)
+        if notify:
+            conn.execute(
+                "INSERT INTO commands(command, argument, created_utc) VALUES (?,?,?)",
+                (FORGET, json.dumps([start_utc, end_utc]), time.time()),
+            )
         return affected
 
 
-def delete_all(conn: sqlite3.Connection) -> None:
+def delete_all(conn: sqlite3.Connection, *, notify: bool = True) -> None:
+    """Remove all history. See delete_range for `notify`."""
     with _tx(conn):
         conn.execute("DELETE FROM segments")
+        conn.execute("DELETE FROM moments")
         conn.execute("DELETE FROM heartbeat")
         conn.execute("DELETE FROM commands")
+        # The status row carries the pending segment (which crash recovery
+        # would re-insert) and when the current activity began. The start is
+        # moved to now rather than cleared: that it is set at all is how a
+        # restart knows the last tracker died instead of being stopped.
+        now = time.time()
+        conn.execute(
+            "UPDATE status SET pending_segment = NULL,"
+            " open_segment_start_utc = CASE WHEN open_segment_start_utc IS NULL"
+            "   THEN NULL ELSE ? END,"
+            " state_since_utc = CASE WHEN state_since_utc IS NULL THEN NULL ELSE ? END"
+            " WHERE id = 1",
+            (now, now),
+        )
+        if notify:
+            conn.execute(
+                "INSERT INTO commands(command, argument, created_utc) VALUES (?,?,?)",
+                (FORGET, None, now),
+            )
+
+
+def scrub(conn: sqlite3.Connection) -> None:
+    """After a deletion: fold the write-ahead log back into the database file.
+
+    secure_delete zeroes the deleted rows in the database, but the pages as
+    they were before can sit in the -wal file until the next checkpoint. Best
+    effort -- a reader in the middle of a query makes SQLite decline, and then
+    the ordinary automatic checkpoint does the same job a little later.
+    """
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    except sqlite3.Error:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Moments (the fine detail) and the live key
+# ---------------------------------------------------------------------------
+
+
+def insert_moments(conn: sqlite3.Connection, runs) -> None:
+    """Store finished runs (attention.Run). One transaction for the batch."""
+    rows = [(r.start, r.end, r.track, r.kind) for r in runs if r.end > r.start]
+    if not rows:
+        return
+    with _tx(conn):
+        conn.executemany(
+            "INSERT INTO moments(start_utc, end_utc, track, kind) VALUES (?,?,?,?)",
+            rows,
+        )
+
+
+def moments_between(
+    conn: sqlite3.Connection, start_utc: float, end_utc: float
+) -> list[sqlite3.Row]:
+    """Runs that overlap [start_utc, end_utc), oldest first."""
+    return list(
+        conn.execute(
+            "SELECT * FROM moments WHERE end_utc > ? AND start_utc < ?"
+            " ORDER BY start_utc, id",
+            (start_utc, end_utc),
+        )
+    )
+
+
+def _delete_moments(conn: sqlite3.Connection, start_utc: float, end_utc: float) -> None:
+    """Remove [start_utc, end_utc) from the moments, clipping what straddles it
+    -- the same four cases as segments in delete_range."""
+    for row in list(
+        conn.execute(
+            "SELECT * FROM moments WHERE start_utc < ? AND end_utc > ?",
+            (start_utc, end_utc),
+        )
+    ):
+        conn.execute("UPDATE moments SET end_utc = ? WHERE id = ?", (start_utc, row["id"]))
+        conn.execute(
+            "INSERT INTO moments(start_utc, end_utc, track, kind) VALUES (?,?,?,?)",
+            (end_utc, row["end_utc"], row["track"], row["kind"]),
+        )
+    conn.execute(
+        "DELETE FROM moments WHERE start_utc >= ? AND end_utc <= ?", (start_utc, end_utc)
+    )
+    conn.execute(
+        "UPDATE moments SET end_utc = ? WHERE start_utc < ? AND end_utc > ? AND end_utc <= ?",
+        (start_utc, start_utc, start_utc, end_utc),
+    )
+    conn.execute(
+        "UPDATE moments SET start_utc = ?"
+        " WHERE start_utc >= ? AND start_utc < ? AND end_utc > ?",
+        (end_utc, start_utc, end_utc, end_utc),
+    )
+
+
+def live_key(conn: sqlite3.Connection) -> str:
+    """The shared secret for the live feed; made the first time it is asked for.
+
+    It keeps another program on this computer from feeding the Live page made-up
+    readings. It lives beside the history it protects: anything that can read
+    this file can read all of that already.
+    """
+    row = conn.execute("SELECT value FROM meta WHERE key = 'live_key'").fetchone()
+    if row is not None:
+        return row["value"]
+    with _tx(conn):
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('live_key', ?)",
+            (secrets.token_urlsafe(24),),
+        )
+    return conn.execute("SELECT value FROM meta WHERE key = 'live_key'").fetchone()["value"]
 
 
 # ---------------------------------------------------------------------------
@@ -565,11 +777,15 @@ def prune(conn: sqlite3.Connection, now: float) -> None:
 
     Segments are never touched: they are the user's history. Heartbeats older
     than the retention window can no longer render a "tracker off" gap anyone
-    will look at, and consumed commands are pure debris.
+    will look at, consumed commands are pure debris, and moments -- the
+    to-the-second detail -- are kept for MOMENT_RETENTION_S and no longer.
     """
     with _tx(conn):
         conn.execute(
             "DELETE FROM heartbeat WHERE ts_utc < ?", (now - HEARTBEAT_RETENTION_S,)
+        )
+        conn.execute(
+            "DELETE FROM moments WHERE end_utc < ?", (now - MOMENT_RETENTION_S,)
         )
         conn.execute(
             "DELETE FROM commands WHERE consumed_utc IS NOT NULL"

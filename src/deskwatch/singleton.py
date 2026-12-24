@@ -97,9 +97,9 @@ def _pid_alive_windows(pid: int) -> bool:
 
 def wait_for_exit(pid: int, timeout: float) -> bool:
     """Wait for a process to go away. True if it did."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while _pid_alive(pid):
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False
         time.sleep(0.2)
     return True
@@ -182,9 +182,9 @@ def lock_holder(data_dir: Path, name: str) -> int | None:
 
 def wait_for_release(data_dir: Path, name: str, timeout: float) -> bool:
     """Wait until nobody holds the `name` lock. True if it was released."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while lock_holder(data_dir, name) is not None:
-        if time.time() >= deadline:
+        if time.monotonic() >= deadline:
             return False
         time.sleep(0.2)
     return True

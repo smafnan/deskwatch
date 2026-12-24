@@ -1,29 +1,40 @@
-{# One segment, with a one-click correction menu. Your answer always wins. #}
+{# One stretch of the day. A stored segment gets a one-click correction menu
+   (your answer always wins); what is still in progress, and time the tracker
+   was off, are listed too but have nothing to correct. #}
 {# A segment can be listed twice on one page (in "Check these" and in the full
    list), so the caller names the list: two elements may not share an id. #}
-<div class="session" id="{{ row_prefix|default('segment') }}-{{ seg.id }}">
-  <span class="dot" style="background: {{ seg.color }}" aria-hidden="true"></span>
-  <span class="when">{{ seg.start_clock }} &ndash; {{ seg.end_clock }}</span>
-  <span class="dur">{{ seg.human }}</span>
-
-  <span class="tag" style="background: {{ seg.color }}22; color: {{ seg.color }}">
-    {{ seg.label }}
+{% set prefix = row_prefix|default('segment') %}
+<div class="session{{ ' off' if seg.off }}"{% if seg.key %} id="{{ prefix }}-{{ seg.key }}"{% endif %}>
+  {# Two groups, so a narrow screen can put the times on one line and the
+     activity on the next, with the button beside both. #}
+  <span class="time">
+    <span class="when">{{ seg.start_clock }} &ndash; {{ seg.end_clock }}</span>
+    <span class="dur">{{ seg.human }}</span>
+  </span>
+  <span class="desc">
+    <span class="what">{{ seg.label }}</span>
+    {% if seg.unsaved %}
+    <span class="muted small">{{ seg.unsaved }} &mdash; you can correct it once it is saved</span>
+    {% elif seg.corrected %}
+    <span class="muted small">you fixed this</span>
+    {% elif not seg.off and seg.confidence < 0.65 %}
+    <span class="muted small">{{ (seg.confidence * 100)|round|int }}% sure</span>
+    {% endif %}
   </span>
 
-  {% if seg.corrected %}
-  <span class="muted small">you fixed this</span>
-  {% elif seg.confidence < 0.65 %}
-  <span class="muted small">{{ (seg.confidence * 100)|round|int }}% sure</span>
-  {% endif %}
-
+  {% if seg.key %}
   <details class="fix">
-    <summary>Not right?</summary>
+    {# The id is what lets the page hand the keyboard back to this row after it
+       has been redrawn, by the 30-second refresh or by a correction. #}
+    <summary id="fix-{{ prefix }}-{{ seg.key }}"{{ ' autofocus' if focus_id == prefix ~ '-' ~ seg.key }}>Not right?</summary>
     {# One form for the row, and the button you press says which activity:
        a form per button made every row ten times heavier than it needs to be,
        on a page that is re-sent every 30 seconds. #}
     <form class="chips" hx-post="/correct" hx-target="#day-body" hx-swap="outerHTML">
       <input type="hidden" name="segment_id" value="{{ seg.id }}">
       <input type="hidden" name="day_str" value="{{ day }}">
+      <input type="hidden" name="source" value="{{ prefix }}">
+      {% if pos is defined %}<input type="hidden" name="pos" value="{{ pos }}">{% endif %}
       {% for a in correctable %}
       {% if a != seg.activity %}
       <button class="chip" type="submit" name="activity" value="{{ a }}">{{ activity_labels[a] }}</button>
@@ -31,4 +42,5 @@
       {% endfor %}
     </form>
   </details>
+  {% endif %}
 </div>

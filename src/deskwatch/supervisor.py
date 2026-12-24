@@ -112,7 +112,7 @@ class Child:
         if self.proc is None:
             return
         try:
-            self.proc.wait(timeout=max(0.0, deadline - time.time()))
+            self.proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             log.warning("%s did not stop; killing it", self.name)
             kill_tree(self.proc)
@@ -123,7 +123,7 @@ class Child:
             return
         log.info("stopping %s", self.name)
         delivered = self.request_stop()
-        self.wait_stopped(time.time() + (STOP_TIMEOUT_S if delivered else 0.0))
+        self.wait_stopped(time.monotonic() + (STOP_TIMEOUT_S if delivered else 0.0))
 
 
 def kill_tree(proc: subprocess.Popen) -> None:
@@ -200,7 +200,7 @@ def run(data_dir: Path, data_dir_arg: list[str]) -> int:
             if stop_file.exists():
                 log.info("stop requested")
                 break
-            now = time.time()
+            now = time.monotonic()
             for child in children:
                 child.check(now)
             time.sleep(1.0)
@@ -211,7 +211,7 @@ def run(data_dir: Path, data_dir_arg: list[str]) -> int:
         deadlines = []
         for child in children:
             delivered = child.request_stop()
-            deadlines.append(time.time() + (STOP_TIMEOUT_S if delivered else 0.0))
+            deadlines.append(time.monotonic() + (STOP_TIMEOUT_S if delivered else 0.0))
         for child, deadline in zip(children, deadlines, strict=True):
             child.wait_stopped(deadline)
         stop_file.unlink(missing_ok=True)

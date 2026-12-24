@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 import pytest
@@ -383,3 +384,68 @@ def test_discarding_a_command_consumes_it_without_touching_the_others(conn):
     db.discard_commands(conn, "shutdown", T0)
 
     assert [r["command"] for r in db.take_commands(conn, T0 + 1)] == ["pause"]
+
+
+# --------------------------------------------------------------------------
+# Delete means delete
+# --------------------------------------------------------------------------
+
+
+def test_deleted_rows_are_overwritten_not_just_unlinked(conn):
+    assert conn.execute("PRAGMA secure_delete").fetchone()[0] == 1
+
+
+def test_command_order_survives_deleting_everything(conn):
+    """A tracker tells old commands from new ones by their place in the queue,
+    so the numbering must never start again -- not even after "delete all"."""
+    assert db.last_command_id(conn) == 0
+    db.push_command(conn, "pause")
+    first = db.last_command_id(conn)
+    db.delete_all(conn)
+    assert db.push_command(conn, "pause") > first
+    assert db.last_command_id(conn) > first
+
+
+def _pending_in_status(conn, start, end):
+    db.write_status(
+        conn, state=Activity.AT_DESK, paused_reason=None, state_since_utc=end,
+        reading=None, open_segment_start_utc=end,
+        pending=Segment(start, end, Activity.EATING, confidence=0.7),
+        camera_status="ok", fps=1.0, paused=False, now=end + 10,
+    )
+
+
+def test_delete_all_tells_the_tracker_and_empties_what_recovery_would_restore(conn):
+    _pending_in_status(conn, T0, T0 + 300)
+    db.delete_all(conn)
+
+    assert [(r["command"], r["argument"]) for r in db.take_commands(conn, T0)] == [
+        (db.FORGET, None)
+    ]
+    assert db.read_status(conn)["pending_segment"] is None
+    # A tracker that crashed and restarts now must not bring anything back.
+    db.recover_open_segment(conn)
+    assert conn.execute("SELECT COUNT(*) FROM segments").fetchone()[0] == 0
+
+
+def test_delete_range_tells_the_tracker_which_span_and_clips_the_pending_segment(conn):
+    _pending_in_status(conn, T0, T0 + 300)
+    db.delete_range(conn, T0 + 100, T0 + 1000)
+
+    [row] = db.take_commands(conn, T0)
+    assert row["command"] == db.FORGET
+    assert json.loads(row["argument"]) == [T0 + 100, T0 + 1000]
+    pending = json.loads(db.read_status(conn)["pending_segment"])
+    assert (pending["start_utc"], pending["end_utc"]) == (T0, T0 + 100)
+
+
+def test_a_pending_segment_wholly_inside_the_deleted_span_is_dropped(conn):
+    _pending_in_status(conn, T0 + 200, T0 + 300)
+    db.delete_range(conn, T0 + 100, T0 + 1000)
+    assert db.read_status(conn)["pending_segment"] is None
+
+
+def test_the_trackers_own_repeat_of_a_deletion_queues_nothing(conn):
+    db.delete_range(conn, T0, T0 + 10, notify=False)
+    db.delete_all(conn, notify=False)
+    assert db.take_commands(conn, T0) == []

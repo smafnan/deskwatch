@@ -4,15 +4,18 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}DeskWatch{% endblock %}</title>
-  <link rel="stylesheet" href="/static/app.css">
-  <script src="/static/htmx.min.js"></script>
+  <link rel="stylesheet" href="/static/app.css?v={{ asset_v }}">
+  <script src="/static/htmx.min.js?v={{ asset_v }}"></script>
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <header>
     <span class="brand">DeskWatch</span>
     <nav aria-label="Primary">
-      <a href="/day/{{ today }}" class="{{ 'on' if page == 'today' }}">Today</a>
+      {# "/" and not today's date: a tab left open overnight would otherwise
+         keep a link to yesterday under the word Today. #}
+      <a href="/live" class="{{ 'on' if page == 'live' }}">Live</a>
+      <a href="/" class="{{ 'on' if page == 'today' }}">Today</a>
       <a href="/history" class="{{ 'on' if page == 'history' }}">History</a>
       <a href="/settings" class="{{ 'on' if page == 'settings' }}">Settings</a>
     </nav>

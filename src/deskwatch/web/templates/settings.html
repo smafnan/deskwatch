@@ -3,34 +3,37 @@
 {% block title %}Settings &middot; DeskWatch{% endblock %}
 
 {% block content %}
-  <h1 style="margin:0 0 20px">Settings</h1>
+  <div class="row head"><h1>Settings</h1></div>
   {% if message %}<div class="banner">{{ message }}</div>{% endif %}
 
   <div class="panel">
     <h2>What counts as what</h2>
-    <p class="small muted" style="margin:-6px 0 14px">
+    <p class="small muted lead">
       This is yours to decide, not the camera's. It is applied when a page is drawn, so
       changing one recolours your whole history instantly.
       <b>At desk defaults to neutral</b> because the camera genuinely cannot tell working
       from browsing &mdash; they look identical. Set it to productive only if you mean it.
     </p>
-    {# One form per row, NOT forms inside a <table>: the HTML parser hoists a
-       form out of table rows, silently re-associating every row's inputs with
-       the first form -- saving row 3 could submit row 1's activity. #}
-    {% for r in rows %}
-    <form method="post" action="/mapping" class="maprow">
-      <span class="dot" style="background: {{ r.color }}" aria-hidden="true"></span>
-      <span class="mapname">{{ r.label }}</span>
-      <input type="hidden" name="activity" value="{{ r.activity }}">
-      <label class="sr-only" for="map-{{ r.activity }}">{{ r.label }} counts as</label>
-      <select name="mapping" id="map-{{ r.activity }}">
-        {% for m in ['productive','neutral','wasted','unknown'] %}
-        <option value="{{ m }}" {{ 'selected' if r.mapping == m }}>{{ m }}</option>
-        {% endfor %}
-      </select>
-      <button type="submit">Save</button>
+    {# One form and one Save for the whole list. The rows are plain blocks, not
+       table rows: a form may not wrap table rows, and a browser that meets one
+       quietly moves it, which is how one row's Save once sent another row's
+       value. #}
+    <form method="post" action="/mappings">
+      {% for r in rows %}
+      <div class="maprow">
+        <label class="mapname" for="map-{{ r.activity }}">{{ r.label }}</label>
+        <select name="map-{{ r.activity }}" id="map-{{ r.activity }}">
+          {% for m in ['productive','neutral','wasted','unknown'] %}
+          <option value="{{ m }}" {{ 'selected' if r.mapping == m }}>{{ counts_as[m] }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      {% endfor %}
+      <p class="row savebar">
+        <button type="submit" class="primary">Save</button>
+        <span class="small muted">Saves every row above.</span>
+      </p>
     </form>
-    {% endfor %}
   </div>
 
   <div class="panel">
@@ -43,20 +46,22 @@
       </tbody>
     </table>
     {% else %}
-    <p class="empty">No zones drawn yet &mdash; most activities cannot be detected without them.</p>
+    <p class="empty">No zones drawn yet. Sitting in front of the camera counts as being at your
+      desk; sleeping, cooking, praying and the couch need a zone each.</p>
     {% endif %}
-    <p class="small" style="margin-top:14px">
+    <p class="small note">
       Calibration needs the camera to itself, so stop DeskWatch around it:
     </p>
-    <p><code>uv run deskwatch stop</code> &rarr; <code>uv run deskwatch calibrate</code>
-       &rarr; <code>uv run deskwatch start</code></p>
+    <p><code>uv run deskwatch stop</code>, then <code>uv run deskwatch calibrate</code>,
+       then <code>uv run deskwatch start</code></p>
     <p class="small muted">Camera {{ config.camera_index }} &middot; data in <code>{{ data_dir }}</code></p>
   </div>
 
   <div class="panel">
     <h2>Export</h2>
     <form method="get" action="/export.csv" class="row">
-      <input type="date" name="day" value="{{ today }}">
+      <label class="sr-only" for="export-day">Day to export</label>
+      <input type="date" id="export-day" name="day" value="{{ today }}">
       <button type="submit">Download CSV</button>
       <span class="small muted">Includes what the camera guessed vs what you corrected.</span>
     </form>
@@ -64,15 +69,18 @@
 
   <div class="panel">
     <h2>Delete data</h2>
-    <form method="post" action="/delete-day" class="row" style="margin-bottom:14px">
-      <input type="date" name="day_str" value="{{ today }}">
-      <input name="confirm" placeholder="type DELETE" required>
+    <form method="post" action="/delete-day" class="row">
+      <label class="sr-only" for="delete-day">Day to delete</label>
+      <input type="date" id="delete-day" name="day_str" value="{{ today }}">
+      <label class="sr-only" for="delete-day-confirm">Type DELETE to confirm</label>
+      <input id="delete-day-confirm" name="confirm" placeholder="type DELETE" required>
       <button type="submit" class="danger">Delete that day</button>
     </form>
     <form method="post" action="/delete-all" class="row">
-      <input name="confirm" placeholder="type DELETE EVERYTHING" required style="min-width:220px">
+      <label class="sr-only" for="delete-all-confirm">Type DELETE EVERYTHING to confirm</label>
+      <input id="delete-all-confirm" class="long" name="confirm" placeholder="type DELETE EVERYTHING" required>
       <button type="submit" class="danger">Delete all history</button>
     </form>
-    <p class="small muted" style="margin-bottom:0">There is no undo.</p>
+    <p class="small muted note">There is no undo.</p>
   </div>
 {% endblock %}

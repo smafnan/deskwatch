@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
+import os
 import sys
 import time
 
@@ -298,3 +300,78 @@ def test_no_console_at_all_does_not_crash_a_command(monkeypatch):
     finally:
         sys.stdout.close()
         sys.stderr.close()
+
+
+# --------------------------------------------------------------------------
+# The tracker process: idle worker threads, and what goes in its log
+# --------------------------------------------------------------------------
+
+IDLE_THREAD_SETTINGS = ("KMP_BLOCKTIME", "OMP_WAIT_POLICY")
+
+
+@pytest.fixture()
+def clean_thread_env():
+    before = {name: os.environ.pop(name, None) for name in IDLE_THREAD_SETTINGS}
+    yield
+    for name, value in before.items():
+        os.environ.pop(name, None)
+        if value is not None:
+            os.environ[name] = value
+
+
+def test_idle_worker_threads_are_told_to_sleep(clean_thread_env):
+    """Measured on Windows: left to its default, the maths library keeps every
+    idle worker thread spinning for a fifth of a second after each piece of
+    work, which at one frame a second is most of the time -- about 130-170% of
+    a core, against about 25% with this set."""
+    cli._calm_idle_threads()
+    assert os.environ["KMP_BLOCKTIME"] == "0"
+    assert os.environ["OMP_WAIT_POLICY"] == "PASSIVE"
+
+
+def test_a_thread_setting_the_user_chose_is_left_alone(clean_thread_env):
+    os.environ["KMP_BLOCKTIME"] = "200"
+    cli._calm_idle_threads()
+    assert os.environ["KMP_BLOCKTIME"] == "200"
+
+
+@pytest.fixture()
+def restore_logging():
+    root = logging.getLogger()
+    handlers, level = list(root.handlers), root.level
+    yield
+    for h in list(root.handlers):
+        if h not in handlers:
+            root.removeHandler(h)
+            h.close()
+    for h in handlers:
+        if h not in root.handlers:
+            root.addHandler(h)
+    root.setLevel(level)
+
+
+def test_the_tracker_command_applies_it_before_the_models_can_load(
+    tmp_path, monkeypatch, clean_thread_env, restore_logging
+):
+    from deskwatch import tracker
+
+    seen = {}
+    monkeypatch.setattr(
+        tracker, "run", lambda data_dir, config: seen.update(kmp=os.environ.get("KMP_BLOCKTIME"))
+    )
+    assert main(["--data-dir", str(tmp_path), "tracker"]) == 0
+    assert seen == {"kmp": "0"}
+
+
+def test_the_log_level_can_be_raised_when_something_needs_debugging(
+    tmp_path, monkeypatch, restore_logging
+):
+    from deskwatch import logging_setup
+
+    monkeypatch.setenv("DESKWATCH_LOG_LEVEL", "debug")
+    logging_setup.setup(tmp_path, "trap")
+    assert logging.getLogger().level == logging.DEBUG
+
+    monkeypatch.setenv("DESKWATCH_LOG_LEVEL", "nonsense")
+    logging_setup.setup(tmp_path, "trap")
+    assert logging.getLogger().level == logging.INFO

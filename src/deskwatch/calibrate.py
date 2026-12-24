@@ -173,8 +173,9 @@ exist only in memory and are never saved.</p>
 <p class="sub">
 Zones are how activities get detected honestly. Click points around an area, name it,
 pick what it is, and add it. <b>Bed</b> + lying down = sleeping. <b>Prayer mat</b> +
-kneeling = praying. <b>Desk</b> + sitting = at desk. Without zones, only
-<i>away</i>, <i>moving about</i> and <i>on phone</i> can be detected.
+kneeling = praying. <b>Desk</b> + sitting = at desk. With no zones at all, sitting in
+front of the camera is taken as being at your desk, and nothing else about the room
+is known.
 </p>
 
 <div class="bar">
@@ -197,6 +198,7 @@ kneeling = praying. <b>Desk</b> + sitting = at desk. Without zones, only
   <button class="primary" id="save">Save and finish</button>
   <span class="muted">You can re-run calibrate any time to change these.</span>
 </div>
+<p class="muted" id="savemsg" role="status"></p>
 
 <script>
 const KINDS = {kinds_json};
@@ -296,13 +298,30 @@ document.getElementById('add').onclick = () => {{
   document.getElementById('add').disabled = true;
   draw();
 }};
+let confirmedEmpty = false;
 document.getElementById('save').onclick = async () => {{
+  const msg = document.getElementById('savemsg');
+  // An outline that was drawn but never added is what the person meant to
+  // save: add it for them rather than drop it without a word.
+  if (pts.length >= 3) document.getElementById('add').onclick();
+  if (pts.length > 0) {{
+    msg.textContent = 'The outline you started has only ' + pts.length +
+      ' point(s). Click at least 3 points around the area, or press Clear points, then save.';
+    return;
+  }}
+  if (!zones.length && !confirmedEmpty) {{
+    confirmedEmpty = true;
+    msg.textContent = 'No zones are drawn. Without them, sitting in front of the camera ' +
+      'counts as being at your desk and nothing else is known. To draw one: click points ' +
+      'around an area in the picture, then Add zone. To save with no zones, press Save and finish again.';
+    return;
+  }}
   const res = await fetch('/save', {{
     method: 'POST', headers: {{'Content-Type': 'application/json'}},
     body: JSON.stringify({{zones: zones, camera_index: {index}}})
   }});
-  document.getElementById('msg').textContent = res.ok
-    ? 'Saved. You can close this tab.' : 'Save failed.';
+  msg.textContent = res.ok
+    ? 'Saved ' + zones.length + ' zone(s). You can close this tab.' : 'Save failed.';
 }};
 </script>"""
 

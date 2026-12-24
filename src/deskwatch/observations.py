@@ -12,9 +12,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .activities import (
+    MOTION_ACTIVE,
     MOTION_STILL,
     SLEEP_STILL_S,
+    SLEEPER_HOLD_MAX_S,
     SLEEPER_MEMORY_S,
+    SLEEPER_UP_TICKS,
     WAKE_EPISODES,
     WAKE_SUSTAINED_S,
     WAKE_WINDOW_S,
@@ -22,6 +25,7 @@ from .activities import (
     DetectedObject,
     Person,
     Verdict,
+    ZoneKind,
     apply_confidence_floor,
     classify_activity,
 )
@@ -31,6 +35,15 @@ from .posture import Posture, PostureResult
 
 #: Covered/dark are measured on this downscaled grayscale copy.
 STATS_SIZE = (160, 120)
+
+#: With more than one person in view, the one whose box overlaps the box
+#: followed a moment ago by at least this much is taken to be the same one.
+#: This is "the same spot", not "the same person": nobody is recognised.
+FOLLOW_MIN_OVERLAP = 0.3
+#: How long that spot is remembered through missed detections.
+FOLLOW_MEMORY_S = 5.0
+#: Places you lie down to rest. Lying in one of them is what can become sleep.
+RESTING_ZONES = (ZoneKind.BED.value, ZoneKind.COUCH.value)
 
 
 @dataclass(frozen=True)
@@ -103,6 +116,17 @@ def motion_energy(frame, previous) -> tuple[float, object, object]:
     return changed, small, diff
 
 
+def box_overlap(a: Person, b: Person) -> float:
+    """Intersection over union of two person boxes, 0-1."""
+    w = min(a.x2, b.x2) - max(a.x1, b.x1)
+    h = min(a.y2, b.y2) - max(a.y1, b.y1)
+    if w <= 0 or h <= 0:
+        return 0.0
+    inter = w * h
+    union = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - inter
+    return inter / union if union > 0 else 0.0
+
+
 def person_box_motion(diff, person: Person) -> float | None:
     """Motion energy inside one person's bounding box, 0-1.
 
@@ -149,6 +173,8 @@ class Observer:
         #: its inputs.
         self._clock = 0.0
         self._last_lying_at: float | None = None
+        self._tv_zone_drawn = any(z.kind == ZoneKind.TV.value for z in self.zones)
+        self._forget_people()
 
     def reset(self) -> None:
         """Called when the camera is released, so nothing survives a pause."""
@@ -156,6 +182,21 @@ class Observer:
         self._dark_streak = 0
         self._reset_stillness()
         self._last_lying_at = None
+        self._forget_people()
+
+    def _forget_people(self) -> None:
+        #: The box followed on the last tick anyone was seen, and when.
+        self._followed: Person | None = None
+        self._followed_at = 0.0
+        #: Where someone was last seen lying in a resting zone, and the names
+        #: of those zones -- the place to keep watching if the detector loses
+        #: them (see _held_asleep).
+        self._sleeper: Person | None = None
+        self._sleeper_zones: tuple[str, ...] = ()
+        #: How long they have now gone unseen, in seconds.
+        self._unseen_for = 0.0
+        #: Ticks in a row on which the person followed was not lying there.
+        self._up_run = 0
 
     def _reset_stillness(self) -> None:
         self._still_seconds = 0.0
@@ -207,14 +248,17 @@ class Observer:
             )
 
         if not people:
+            held = self._held_asleep(motion, dt, diff)
+            if held is not None:
+                return held
             self._track_stillness(motion, dt, lying=False)
             return Reading(
                 Activity.AWAY, 0.95, "nobody visible in frame", "-", (), (), 0, motion
             )
 
-        # Multi-person: the person whose posture we are most sure of wins. There
-        # is no per-person attribution in this version -- the room has one story.
-        best = max(range(len(people)), key=lambda i: postures[i].confidence)
+        # Multi-person: there is no per-person attribution in this version --
+        # the room has one story, and _choose decides whose it is.
+        best = self._choose(people, postures)
         person = people[best]
         posture = postures[best]
 
@@ -230,6 +274,19 @@ class Observer:
         zones = zones_containing(cx, cy, self.zones)
         kinds = [z.kind for z in zones]
 
+        self._followed, self._followed_at = person, self._clock
+        self._unseen_for = 0.0
+        if posture.posture is Posture.LYING and any(k in RESTING_ZONES for k in kinds):
+            self._sleeper = person
+            self._sleeper_zones = tuple(z.name for z in zones)
+            self._up_run = 0
+        elif self._sleeper is not None:
+            # Seen, and not lying where they slept. One such tick is the pose
+            # model wobbling; a few in a row is someone who got up.
+            self._up_run += 1
+            if self._up_run >= SLEEPER_UP_TICKS:
+                self._sleeper = None
+
         verdict: Verdict = apply_confidence_floor(
             classify_activity(
                 person=person,
@@ -239,6 +296,8 @@ class Observer:
                 objects=objects,
                 motion=effective_motion,
                 still_seconds=self._still_seconds,
+                tv_zone_drawn=self._tv_zone_drawn,
+                no_zones_drawn=not self.zones,
             )
         )
 
@@ -251,6 +310,81 @@ class Observer:
             objects=tuple(sorted({o.name for o in objects})),
             people=len(people),
             motion=effective_motion,
+        )
+
+    def _choose(
+        self, people: Sequence[Person], postures: Sequence[PostureResult]
+    ) -> int:
+        """Whose story the room tells, when more than one person is in view.
+
+        In order: someone inside a drawn zone (zones are where your own
+        activities happen), then whoever is where the person followed a moment
+        ago was, then the larger -- nearer -- body. How sure the geometry is of
+        a posture comes last: on its own it made a visitor standing in the room
+        beat you sitting at your desk, every second, because standing is the
+        posture it is surest of.
+        """
+        if len(people) == 1:
+            return 0
+        recent = (
+            self._followed
+            if self._followed is not None
+            and self._clock - self._followed_at <= FOLLOW_MEMORY_S
+            else None
+        )
+
+        def rank(i: int) -> tuple:
+            p = people[i]
+            overlap = box_overlap(p, recent) if recent is not None else 0.0
+            same_spot = overlap >= FOLLOW_MIN_OVERLAP
+            return (
+                bool(zones_containing(*p.center, self.zones)),
+                same_spot,
+                overlap if same_spot else 0.0,
+                (p.x2 - p.x1) * (p.y2 - p.y1),
+                postures[i].confidence,
+            )
+
+        return max(range(len(people)), key=rank)
+
+    def _held_asleep(self, motion: float, dt: float, diff) -> Reading | None:
+        """Nobody is detected. If someone was asleep and nothing has moved where
+        they lay, they still are -- the pose model loses people under a blanket.
+
+        Stillness is measured in the box they were last seen in, not across the
+        frame: a TV flickering across the room is not the sleeper moving. The
+        hold ends, and the tick reads as nobody there, when that spot moves a
+        lot (they got up, unseen), when the stay-asleep rule says they woke, or
+        when they have gone unseen for SLEEPER_HOLD_MAX_S.
+        """
+        sleeper = self._sleeper
+        if sleeper is None or self._still_seconds < SLEEP_STILL_S:
+            return None
+        there = person_box_motion(diff, sleeper) if diff is not None else None
+        there = motion if there is None else there
+        if there >= MOTION_ACTIVE or self._unseen_for >= SLEEPER_HOLD_MAX_S:
+            self._sleeper = None
+            return None
+
+        self._unseen_for += dt
+        self._track_stillness(there, dt, lying=True)
+        if self._still_seconds < SLEEP_STILL_S:
+            # Awake by the stay-asleep rule, and still not to be seen: no
+            # honest way to say what they are doing. Let go.
+            self._sleeper = None
+            return Reading(
+                Activity.AWAY, 0.95, "nobody visible in frame", "-", (), (), 0, there
+            )
+        return Reading(
+            Activity.SLEEPING,
+            0.6,
+            "asleep, out of the camera's sight; nothing has moved where you lay "
+            f"for {int(self._still_seconds // 60)} min",
+            Posture.LYING.value,
+            self._sleeper_zones,
+            (),
+            0,
+            there,
         )
 
     def _track_stillness(self, motion: float, dt: float, lying: bool) -> None:

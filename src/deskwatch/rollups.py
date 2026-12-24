@@ -152,10 +152,21 @@ def rollup_day(
     mapping: Mapping[str, str],
     tz: tzinfo | None = None,
     now: float | None = None,
+    gaps_known_from: float | None = None,
 ) -> DayRollup:
+    """`gaps_known_from`: heartbeats older than this have been pruned, so before
+    it nothing can be said about whether the tracker was running. Gaps are only
+    looked for from there on, and what was recorded earlier is shown as it was
+    recorded -- a day with no heartbeats left is not a day the tracker was off.
+    """
     start, end = local_day_bounds(day, tz)
     clipped = clip_segments(segments, start, end)
-    gaps = find_no_data_gaps(heartbeats, start, end, now=now)
+    gap_start = start if gaps_known_from is None else max(start, gaps_known_from)
+    gaps = (
+        find_no_data_gaps(heartbeats, gap_start, end, now=now)
+        if gap_start < end
+        else []
+    )
     kept = subtract_gaps(clipped, gaps)
 
     by_activity: dict[str, float] = {a.value: 0.0 for a in Activity}
@@ -191,6 +202,19 @@ def format_duration(seconds: float) -> str:
         return f"{h} h {m:02d} m"
     if m:
         return f"{m} m"
+    return f"{s} s"
+
+
+def format_span(seconds: float) -> str:
+    """A length of time to the second, for what is measured by the second:
+    "42 s", "5 min 12 s", "1 h 04 min"."""
+    seconds = int(max(0.0, seconds))
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h} h {m:02d} min"
+    if m:
+        return f"{m} min {s} s" if s else f"{m} min"
     return f"{s} s"
 
 

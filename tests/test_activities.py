@@ -31,7 +31,10 @@ def obj(name, x, y, size=0.03) -> DetectedObject:
     return DetectedObject(name, x - size, y - size, x + size, y + size, 0.6)
 
 
-def classify(zones=(), posture=Posture.SITTING, objects=(), motion=0.0, still=0.0, p=None):
+def classify(
+    zones=(), posture=Posture.SITTING, objects=(), motion=0.0, still=0.0, p=None,
+    tv_zone_drawn=False, no_zones_drawn=False,
+):
     return apply_confidence_floor(
         classify_activity(
             person=p if p is not None else person(),
@@ -41,6 +44,8 @@ def classify(zones=(), posture=Posture.SITTING, objects=(), motion=0.0, still=0.
             objects=list(objects),
             motion=motion,
             still_seconds=still,
+            tv_zone_drawn=tv_zone_drawn,
+            no_zones_drawn=no_zones_drawn,
         )
     )
 
@@ -225,3 +230,98 @@ def test_every_verdict_explains_itself():
         v = classify(zones=zones, posture=posture)
         assert v.reason and len(v.reason) > 5, (zones, posture)
         assert 0.0 <= v.confidence <= 1.0
+
+
+# --------------------------------------------------------------------------
+# Situations that used to fall through to "moving about" or a guess
+# --------------------------------------------------------------------------
+
+
+def test_standing_still_at_the_desk_is_at_the_desk():
+    """A standing desk. It used to be "moving about" for as long as you stood."""
+    v = classify([ZoneKind.DESK.value], Posture.STANDING, motion=0.01)
+    assert v.activity is Activity.AT_DESK
+    assert "standing" in v.reason
+    sure = classify(
+        [ZoneKind.DESK.value], Posture.STANDING, [obj("laptop", 0.5, 0.6)], motion=0.01
+    )
+    assert sure.confidence > v.confidence, "a laptop in view makes it surer"
+
+
+def test_walking_through_the_desk_zone_is_not_at_the_desk():
+    v = classify([ZoneKind.DESK.value], Posture.STANDING, motion=0.2)
+    assert v.activity is not Activity.AT_DESK
+
+
+def test_sitting_on_the_bed_is_in_bed_not_moving_about():
+    v = classify([ZoneKind.BED.value], Posture.SITTING)
+    assert v.activity is Activity.IN_BED_AWAKE
+    assert v.reason == "sitting on the bed"
+
+
+def test_sitting_on_the_bed_with_a_phone_is_still_on_the_phone():
+    v = classify([ZoneKind.BED.value], Posture.SITTING, [obj("cell_phone", 0.55, 0.55)])
+    assert v.activity is Activity.ON_PHONE
+
+
+def test_the_couch_without_any_sign_of_a_tv_is_called_a_guess():
+    v = classify([ZoneKind.COUCH.value], Posture.SITTING)
+    assert v.activity is Activity.WATCHING_TV
+    assert v.confidence < 0.5
+    assert "guess" in v.reason
+
+
+def test_a_tv_in_view_or_a_drawn_tv_zone_makes_the_couch_surer():
+    guess = classify([ZoneKind.COUCH.value], Posture.SITTING)
+    zone = classify([ZoneKind.COUCH.value], Posture.SITTING, tv_zone_drawn=True)
+    seen = classify([ZoneKind.COUCH.value], Posture.SITTING, [obj("tv", 0.9, 0.2)])
+    assert guess.confidence < zone.confidence < seen.confidence
+    assert seen.activity is zone.activity is Activity.WATCHING_TV
+
+
+def test_lying_still_on_the_couch_for_five_minutes_is_a_nap():
+    v = classify([ZoneKind.COUCH.value], Posture.LYING, motion=0.0, still=SLEEP_STILL_S + 1)
+    assert v.activity is Activity.SLEEPING
+    assert "couch" in v.reason
+    awake = classify([ZoneKind.COUCH.value], Posture.LYING, motion=0.0, still=60)
+    assert awake.activity is Activity.WATCHING_TV
+
+
+def test_lying_in_the_exercise_zone_is_exercise():
+    v = classify([ZoneKind.EXERCISE.value], Posture.LYING, motion=0.02)
+    assert v.activity is Activity.EXERCISING
+
+
+def test_lying_on_the_floor_elsewhere_is_unknown_and_says_why():
+    v = classify([], Posture.LYING)
+    assert v.activity is Activity.UNKNOWN
+    assert "lying" in v.reason
+
+
+# --------------------------------------------------------------------------
+# No zones drawn at all: a webcam on a desk
+# --------------------------------------------------------------------------
+
+
+def test_sitting_at_a_camera_nobody_drew_zones_for_is_taken_as_the_desk():
+    v = classify(no_zones_drawn=True)
+    assert v.activity is Activity.AT_DESK
+    assert "no zones are drawn" in v.reason, "it says why it assumed a desk"
+    with_laptop = classify(no_zones_drawn=True, objects=[obj("laptop", 0.5, 0.8)])
+    assert with_laptop.confidence > v.confidence
+    drawn = classify(zones=[ZoneKind.DESK.value])
+    assert v.confidence < drawn.confidence, "a drawn desk zone is still surer"
+
+
+def test_the_no_zones_rule_is_off_once_any_zone_is_drawn():
+    v = classify(zones=[], no_zones_drawn=False)
+    assert v.activity is Activity.MOVING_ABOUT
+    assert v.reason == "seated, outside any known zone"
+
+
+def test_with_no_zones_a_phone_or_standing_up_is_still_what_it_is():
+    phone = classify(no_zones_drawn=True, objects=[obj("cell_phone", 0.55, 0.55)])
+    assert phone.activity is Activity.ON_PHONE
+    standing = classify(no_zones_drawn=True, posture=Posture.STANDING)
+    assert standing.activity is Activity.MOVING_ABOUT
+    assert classify(no_zones_drawn=True, p=None, posture=Posture.LYING).activity is Activity.UNKNOWN

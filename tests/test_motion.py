@@ -11,7 +11,9 @@ from __future__ import annotations
 import numpy as np
 
 from deskwatch.activities import (
+    MOTION_ACTIVE,
     SLEEP_STILL_S,
+    SLEEPER_HOLD_MAX_S,
     WAKE_EPISODES,
     WAKE_SUSTAINED_S,
     WAKE_WINDOW_S,
@@ -218,3 +220,144 @@ def test_a_roll_over_leaves_one_night_of_sleep_not_three_segments():
 
     assert [s.state for s in segments] == [Activity.IN_BED_AWAKE, Activity.SLEEPING]
     assert segments[-1].duration_s > 3000, "one unbroken stretch of sleep"
+
+
+# --------------------------------------------------------------------------
+# A sleeper the detector cannot see
+# --------------------------------------------------------------------------
+
+NOBODY = {"people": (), "postures": ()}
+
+
+def feed_tv(observer, seconds, *, people=(SLEEPER,), postures=(LYING,)):
+    """The sleeper's own box is still; a TV flickers across the room."""
+    reading = None
+    for _ in range(seconds):
+        reading = observer.observe(
+            mean=110.0, std=30.0, people=list(people), postures=list(postures),
+            objects=[], motion=0.25, dt=1.0, diff=tv_flicker_diff(),
+        )
+    return reading
+
+
+def test_a_sleeper_the_detector_loses_for_twenty_minutes_is_still_asleep():
+    """Measured before the fix: the pose model lost a sleeper for twenty minutes
+    and those twenty minutes were recorded as "away", in the middle of the
+    night. Nobody walked out; nothing in the bed moved."""
+    observer = asleep_observer()
+    lost = feed(observer, 20 * 60, **NOBODY)
+    assert lost.observation is Activity.SLEEPING
+    assert lost.people == 0 and "sight" in lost.reason
+    assert lost.confidence < 0.9, "held, so less sure than seen"
+    assert feed(observer, 1).observation is Activity.SLEEPING
+
+
+def test_a_sleeper_is_not_held_asleep_for_ever():
+    observer = asleep_observer()
+    assert feed(observer, SLEEPER_HOLD_MAX_S, **NOBODY).observation is Activity.SLEEPING
+    assert feed(observer, 5, **NOBODY).observation is Activity.AWAY
+
+
+def test_someone_who_gets_up_unseen_is_not_held_asleep():
+    """Nobody detected, but the bed itself moves a lot: that is a person leaving
+    it, not a person asleep in it."""
+    observer = asleep_observer()
+    feed(observer, 30, **NOBODY)
+    assert feed(observer, 2, moving=True, **NOBODY).observation is Activity.AWAY
+    assert feed(observer, 60, **NOBODY).observation is Activity.AWAY
+
+
+def test_someone_seen_getting_up_and_leaving_is_away_at_once():
+    observer = asleep_observer()
+    standing = PostureResult(Posture.STANDING, 0.9)
+    feed(observer, 4, moving=True, postures=(standing,))
+    assert feed(observer, 1, **NOBODY).observation is Activity.AWAY
+
+
+def test_nobody_is_held_asleep_who_was_not_asleep():
+    observer = Observer(Config(zones=[BED]))
+    assert feed(observer, 60).observation is Activity.IN_BED_AWAKE
+    assert feed(observer, 1, **NOBODY).observation is Activity.AWAY
+
+
+def test_a_tv_does_not_wake_a_sleeper_the_detector_drops_now_and_then():
+    """Found in review: with nobody detected, stillness fell back to the whole
+    frame -- so with a TV on, every dropped detection counted as the sleeper
+    moving, and four of them inside five minutes cost five minutes of sleep."""
+    observer = Observer(Config(zones=[BED]))
+    assert feed_tv(observer, SLEEP_STILL_S + 60).observation is Activity.SLEEPING
+    for _ in range(4):
+        assert feed_tv(observer, 1, **NOBODY).observation is Activity.SLEEPING
+        assert feed_tv(observer, 20).observation is Activity.SLEEPING
+    assert feed_tv(observer, 16, **NOBODY).observation is Activity.SLEEPING
+    assert feed_tv(observer, 1).observation is Activity.SLEEPING
+
+
+def test_the_thresholds_this_relies_on_are_ordered():
+    from deskwatch.activities import MOTION_STILL
+
+    assert MOTION_STILL < MOTION_ACTIVE
+
+
+# --------------------------------------------------------------------------
+# More than one person in the room
+# --------------------------------------------------------------------------
+
+DESK = {"name": "Desk", "kind": "desk", "polygon": [[0.5, 0.0], [1.0, 0.0], [1.0, 1.0], [0.5, 1.0]]}
+
+#: You, sitting at the desk on the right. Legs hidden, so the posture is a
+#: low-confidence "sitting" -- exactly what the desk view gives.
+YOU = Person(x1=0.65, y1=0.3, x2=0.9, y2=0.9, confidence=0.8)
+SEATED = PostureResult(Posture.SITTING, 0.45)
+#: A visitor standing on the left, outside every zone. Standing is the posture
+#: the geometry is surest of.
+VISITOR = Person(x1=0.1, y1=0.1, x2=0.25, y2=0.95, confidence=0.9)
+STANDING = PostureResult(Posture.STANDING, 0.85)
+
+
+def look(observer, seconds, people, postures):
+    reading = None
+    for _ in range(seconds):
+        reading = observer.observe(
+            mean=110.0, std=30.0, people=list(people), postures=list(postures),
+            objects=[], motion=0.0, dt=1.0, diff=STILL_DIFF,
+        )
+    return reading
+
+
+def test_a_visitor_does_not_take_over_your_desk_time():
+    """Measured before the fix: the person followed was whoever's posture the
+    geometry was surest of, and standing always beats sitting at a desk -- so a
+    visitor standing in the room turned your desk time into "moving about"."""
+    observer = Observer(Config(zones=[DESK]))
+    assert look(observer, 30, [YOU], [SEATED]).observation is Activity.AT_DESK
+    for order in ([YOU, VISITOR], [VISITOR, YOU]):
+        postures = [SEATED if p is YOU else STANDING for p in order]
+        reading = look(observer, 60, order, postures)
+        assert reading.observation is Activity.AT_DESK
+        assert reading.people == 2
+
+
+def test_when_you_leave_the_person_still_there_is_the_one_followed():
+    """There is no telling people apart. With one person in view, that person
+    is the room's story -- which is all "follow the same spot" can mean."""
+    observer = Observer(Config(zones=[DESK]))
+    look(observer, 30, [YOU, VISITOR], [SEATED, STANDING])
+    assert look(observer, 5, [VISITOR], [STANDING]).observation is Activity.MOVING_ABOUT
+
+
+def test_with_nobody_in_a_zone_the_one_already_followed_stays_followed():
+    observer = Observer(Config(zones=[]))
+    floor = Person(x1=0.6, y1=0.4, x2=0.9, y2=0.9, confidence=0.8)
+    sitting = PostureResult(Posture.SITTING, 0.45)
+    assert look(observer, 10, [floor], [sitting]).posture == "sitting"
+    reading = look(observer, 30, [VISITOR, floor], [STANDING, sitting])
+    assert reading.posture == "sitting", "the newcomer did not take over"
+
+
+def test_someone_in_a_zone_is_preferred_to_someone_who_is_not():
+    """Who was there first is not known when two people appear together; the
+    zones are where your own activities happen."""
+    observer = Observer(Config(zones=[DESK]))
+    reading = look(observer, 5, [VISITOR, YOU], [STANDING, SEATED])
+    assert reading.observation is Activity.AT_DESK

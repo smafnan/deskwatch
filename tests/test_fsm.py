@@ -220,15 +220,47 @@ def test_away_is_backdated_to_the_moment_the_person_vanished():
 
 
 def test_away_countdown_restarts_if_person_reappears():
-    # Gone 40 s, a glimpse, gone again: AWAY must not fire on the old run.
+    # Gone 40 s, back for a couple of seconds, gone again: AWAY must not fire
+    # on the old run.
     stream = (
         [Obs.PERSON_AT_DESK] * 120
         + [Obs.NO_PERSON] * 40
-        + [Obs.PERSON_IN_ROOM] * 1
+        + [Obs.PERSON_IN_ROOM] * 2
         + [Obs.NO_PERSON] * 30
     )
     st, _, _ = run(stream)
     assert st.state is State.AT_DESK  # 30 s < 60 s of the *new* run
+
+
+def test_one_isolated_sighting_does_not_restart_the_away_countdown():
+    """A single tick of "someone there" in an otherwise empty minute is the
+    detector seeing a coat on a chair, far more often than a person who came
+    back for one second. It used to restart the countdown every time."""
+    stream = (
+        [Obs.PERSON_AT_DESK] * 120
+        + [Obs.NO_PERSON] * 40
+        + [Obs.PERSON_AT_DESK] * 1
+        + [Obs.NO_PERSON] * 30
+    )
+    st, _, _ = run(stream)
+    assert st.state is State.AWAY
+
+
+def test_an_empty_room_with_a_false_sighting_now_and_then_is_away():
+    """Measured before the fix: one false sighting every 45 s kept an empty
+    room recorded as "at desk" for the whole hour."""
+    hour = ([Obs.NO_PERSON] * 44 + [Obs.PERSON_AT_DESK]) * 80
+    segments = run_and_flush([Obs.PERSON_AT_DESK] * 120 + hour)
+
+    assert [s.state for s in segments] == [State.AT_DESK, State.AWAY]
+    assert segments[1].start_utc == T0 + 120, "backdated to when you really left"
+    assert_contiguous(segments)
+
+
+def test_two_sightings_in_a_row_are_someone_coming_back():
+    stream = [Obs.PERSON_AT_DESK] * 120 + ([Obs.NO_PERSON] * 44 + [Obs.PERSON_AT_DESK] * 2) * 40
+    st, _, _ = run(stream)
+    assert st.state is State.AT_DESK, "the countdown restarts each time, as before"
 
 
 def test_dark_is_unobserved_not_away():
@@ -397,3 +429,55 @@ def test_every_observation_is_handled_from_every_state(obs: Obs):
         assert st.state is not None, name
         for seg in emitted:
             assert seg.end_utc > seg.start_utc, name
+
+
+# --------------------------------------------------------------------------
+# Forgetting a deleted span
+# --------------------------------------------------------------------------
+
+
+def _at_desk_since_t0(seconds=200):
+    st = FsmState()
+    for i in range(seconds):
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
+    return st
+
+
+def test_forgetting_everything_starts_the_machine_over():
+    from deskwatch.fsm import forget
+
+    st, kept = forget(_at_desk_since_t0(), float("-inf"), float("inf"), T0 + 200)
+    assert kept == []
+    assert st == FsmState()
+
+
+def test_forgetting_a_past_span_keeps_what_lies_outside_it():
+    from deskwatch.fsm import forget
+
+    st, kept = forget(_at_desk_since_t0(), T0 + 50, T0 + 80, T0 + 200)
+    assert [(s.state, s.start_utc, s.end_utc) for s in kept] == [(State.AT_DESK, T0, T0 + 50)]
+    assert (st.state, st.state_since) == (State.AT_DESK, T0 + 80)
+
+
+def test_forgetting_a_span_that_touches_nothing_changes_nothing():
+    from deskwatch.fsm import forget
+
+    before = _at_desk_since_t0()
+    st, kept = forget(before, T0 - 500, T0 - 100, T0 + 200)
+    assert kept == [] and st == before
+
+
+def test_forgetting_clips_the_pending_segment_too():
+    from deskwatch.fsm import forget
+
+    st = FsmState()
+    for i in range(100):
+        st, _ = step(st, Obs.PERSON_AT_DESK, T0 + i)
+    for i in range(100, 115):  # away committed, the desk segment still pending
+        st, _ = step(st, Obs.PERSON_IN_ROOM, T0 + i)
+    assert st.pending is not None and st.pending.state is State.AT_DESK
+
+    st, kept = forget(st, T0 + 60, T0 + 105, T0 + 115)
+    assert st.pending is None
+    assert [(s.state, s.start_utc, s.end_utc) for s in kept] == [(State.AT_DESK, T0, T0 + 60)]
+    assert st.state_since == T0 + 105

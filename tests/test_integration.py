@@ -7,9 +7,12 @@ geometry, real activity rules, real state machine, real database.
 
 from __future__ import annotations
 
+import logging
+import signal
 import time
 
 import numpy as np
+import pytest
 
 from deskwatch import db
 from deskwatch.activities import Activity, DetectedObject, Person, ZoneKind
@@ -253,7 +256,10 @@ def test_a_dead_camera_is_not_recorded_as_away(tmp_path):
         for i in range(30, 400):  # camera yields nothing from here on
             tracker._tick(T0 + i)
 
-        assert tracker.fsm.state is Activity.AT_DESK  # the FSM never ticked
+        # Blind for longer than a gap: the desk segment was closed where the
+        # frames stopped, and nothing is in progress any more.
+        assert tracker.fsm.state is None
+        assert activities(tracker.conn) == [Activity.AT_DESK.value]
         assert Activity.AWAY.value not in activities(tracker.conn)
         # No heartbeats written, so the span renders as "tracker off".
         assert db.last_heartbeat(tracker.conn) == beats_before
@@ -338,7 +344,6 @@ def test_a_shutdown_meant_for_an_earlier_tracker_is_ignored(tmp_path):
 
     tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
     try:
-        tracker._started_at = time.time() + 5  # unambiguously after the push
         drive(tracker, fake, 5)
         assert tracker.running is True
         assert db.take_commands(tracker.conn, T0 + 5) == [], "consumed, not left to fire later"
@@ -433,3 +438,257 @@ def test_a_tracker_killed_while_running_comes_back_running(tmp_path):
         assert tracker._was_paused_when_killed() is False
     finally:
         tracker.conn.close()
+
+
+# --------------------------------------------------------------------------
+# Commands meant for an earlier tracker
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("command", ["pause", "toggle_pause", "resume"])
+def test_a_command_meant_for_an_earlier_tracker_is_ignored(tmp_path, command):
+    """Pause was clicked on the dashboard while DeskWatch was off. Hours or days
+    later it starts: obeying that click now would switch the tracking off (or
+    back on) behind your back."""
+    conn = db.connect(tmp_path / "deskwatch.db")
+    db.init_db(conn)
+    db.push_command(conn, command)
+    conn.close()
+
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        drive(tracker, fake, 5)
+        assert tracker.paused is False
+        assert db.take_commands(tracker.conn, T0 + 5) == [], "consumed, not left to fire later"
+    finally:
+        tracker.capture.stop()
+        tracker.conn.close()
+
+
+def test_a_fresh_command_is_obeyed_whatever_the_clock_says(tmp_path):
+    """Old or new is decided by the order the commands were queued in, never by
+    their timestamps: a clock that was set back must not make a real click look
+    like a leftover."""
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 40)
+    try:
+        drive(tracker, fake, 5)
+        db.push_command(tracker.conn, "pause")
+        tracker.conn.execute("UPDATE commands SET created_utc = created_utc - 7200")
+        tracker._tick(T0 + 5)
+        assert tracker.paused is True
+    finally:
+        tracker.capture.stop()
+        tracker.conn.close()
+
+
+# --------------------------------------------------------------------------
+# The camera goes away
+# --------------------------------------------------------------------------
+
+
+def _stored(tmp_path):
+    """(activity, start, end) of every stored segment, in seconds after T0."""
+    conn = db.connect(tmp_path / "deskwatch.db")
+    try:
+        return [
+            (r["activity"], r["start_utc"] - T0, r["end_utc"] - T0)
+            for r in conn.execute("SELECT * FROM segments ORDER BY start_utc")
+        ]
+    finally:
+        conn.close()
+
+
+def test_a_long_camera_outage_is_not_credited_to_what_you_did_before(tmp_path):
+    """Ten minutes at the desk, then the camera is gone for four hours (unplugged,
+    or taken by another app), then DeskWatch is stopped. Frames existed for ten
+    minutes, so ten minutes is all that may be recorded."""
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 600)
+    drive(tracker, fake, 600)
+    for i in range(600, 600 + 4 * 3600, 30):  # ticks, but no frames
+        tracker._tick(T0 + i)
+
+    st = db.read_status(tracker.conn)
+    assert st["open_segment_start_utc"] is None, "nothing is in progress while blind"
+    assert st["state"] is None
+
+    tracker._shutdown()
+    assert _stored(tmp_path) == [(Activity.AT_DESK.value, 0.0, 599.0)]
+
+
+def test_stopping_during_a_short_outage_ends_the_segment_at_the_last_frame(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 600)
+    drive(tracker, fake, 600)
+    for i in range(600, 660):  # a minute without frames: too short to be a gap
+        tracker._tick(T0 + i)
+    assert tracker.fsm.state is Activity.AT_DESK, "a short outage does not end the segment"
+
+    tracker._shutdown()  # the real clock is years after T0
+    [(activity, start, end)] = _stored(tmp_path)
+    assert (activity, start) == (Activity.AT_DESK.value, 0.0)
+    assert 599.0 <= end <= 600.0, "ends where the frames ended, not at the stop"
+
+
+# --------------------------------------------------------------------------
+# The clock is changed
+# --------------------------------------------------------------------------
+
+
+def test_setting_the_clock_back_does_not_stop_the_recording(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 400)
+    try:
+        drive(tracker, fake, 200)
+        back = T0 + 200 - 3600  # someone sets the clock back an hour
+        drive(tracker, fake, 200, start=back)
+
+        assert tracker.fsm.state is Activity.AT_DESK, "recording again, on the new clock"
+        assert tracker.fsm.state_since >= back
+        # What was recorded before the step ends where it really ended.
+        assert (Activity.AT_DESK.value, 0.0, 199.0) in _stored(tmp_path)
+        beats = db.heartbeats_between(tracker.conn, back, back + 200)
+        assert len(beats) >= 3, "heartbeats carry on at once, on the new clock"
+    finally:
+        tracker.conn.close()
+
+
+class SteppingClock:
+    """Stands in for the `time` module inside deskwatch.tracker."""
+
+    def __init__(self, wall: float) -> None:
+        self.wall = wall
+        self.mono = 1000.0
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.wall += seconds
+        self.mono += seconds
+
+
+def test_the_loop_keeps_its_pace_when_the_clock_is_set_back(tmp_path, monkeypatch):
+    """Regression: the loop waited for the wall clock to catch up with its next
+    tick, so setting the clock back an hour froze the tracker for an hour -- no
+    recording, no pause, no status."""
+    from deskwatch import tracker as trk
+
+    tracker, _, _ = make_tracker(tmp_path, [])
+    clock = SteppingClock(T0)
+    monkeypatch.setattr(trk, "time", clock)
+    seen: list[float] = []
+
+    def tick(now: float) -> None:
+        seen.append(now)
+        if len(seen) == 10:
+            clock.wall -= 3600
+        if len(seen) == 40:
+            tracker.running = False
+
+    tracker._tick = tick
+    try:
+        tracker._loop()
+        assert len(seen) == 40
+        assert clock.mono - 1000.0 < 45, "one tick a second, clock change or not"
+        assert seen[-1] < T0, "ticks carry the wall time, whatever it now says"
+    finally:
+        tracker.conn.close()
+
+
+# --------------------------------------------------------------------------
+# A pause must hold
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def restore_signals():
+    names = [n for n in ("SIGINT", "SIGTERM", "SIGBREAK") if hasattr(signal, n)]
+    before = {n: signal.getsignal(getattr(signal, n)) for n in names}
+    yield
+    for n, handler in before.items():
+        signal.signal(getattr(signal, n), handler)
+
+
+class LoadCrashes(StubPerception):
+    """The restart dies while loading the models, before its first tick."""
+
+    def load(self) -> None:
+        raise RuntimeError("simulated crash while loading the models")
+
+
+def test_a_pause_survives_a_restart_that_dies_before_its_first_tick(tmp_path, restore_signals):
+    """Paused, crashed, restarted -- and the restart crashed too, before it ever
+    ticked. The one after that must still come back paused: starting the camera
+    there would undo your pause without telling you."""
+    _status_as_left_by(tmp_path, paused=True, clean=False)
+
+    first = Tracker(
+        tmp_path, Config(), source=FakeCamera([]), perception=LoadCrashes(), hotkey=NoHotkey()
+    )
+    assert first._was_paused_when_killed() is True
+    with pytest.raises(RuntimeError):
+        first.run()
+    first.conn.close()
+
+    second, _, _ = make_tracker(tmp_path, [])
+    try:
+        assert second._was_paused_when_killed() is True
+    finally:
+        second.conn.close()
+
+
+# --------------------------------------------------------------------------
+# Delete means delete
+# --------------------------------------------------------------------------
+
+
+def test_deleting_everything_also_forgets_what_is_in_progress(tmp_path):
+    """"Delete all history" while you sit at the desk: the desk session that was
+    already running must not come back, with its old start time, when it ends."""
+    script = ["person_at_desk"] * 300 + ["empty"] * 300
+    tracker, fake, _ = make_tracker(tmp_path, script)
+    try:
+        drive(tracker, fake, 200)
+
+        web = db.connect(tmp_path / "deskwatch.db")
+        db.delete_all(web)
+        web.close()
+
+        drive(tracker, fake, 400, start=T0 + 200)
+        stored = _stored(tmp_path)
+        assert [a for a, _, _ in stored] == [Activity.AT_DESK.value]
+        assert stored[0][1] >= 200.0, "nothing from before the deletion survives"
+    finally:
+        tracker.conn.close()
+
+
+def test_deleting_a_span_clips_the_segment_in_progress(tmp_path):
+    tracker, fake, _ = make_tracker(tmp_path, ["person_at_desk"] * 300)
+    try:
+        drive(tracker, fake, 200)
+
+        web = db.connect(tmp_path / "deskwatch.db")
+        db.delete_range(web, T0 + 100, T0 + 150)
+        web.close()
+
+        tracker.capture.queue.put(fake.read())
+        tracker._tick(T0 + 200)
+        assert _stored(tmp_path) == [(Activity.AT_DESK.value, 0.0, 100.0)]
+        assert tracker.fsm.state is Activity.AT_DESK
+        assert tracker.fsm.state_since == T0 + 150
+    finally:
+        tracker.conn.close()
+
+
+def test_the_log_says_how_the_tracker_is_doing_never_what_you_were_doing(tmp_path, caplog):
+    script = ["person_at_desk"] * 200 + ["empty"] * 200
+    tracker, fake, _ = make_tracker(tmp_path, script)
+    with caplog.at_level(logging.INFO, logger="deskwatch"):
+        drive(tracker, fake, 400)
+        tracker._shutdown()
+
+    text = "\n".join(r.getMessage() for r in caplog.records if r.levelno >= logging.INFO)
+    assert "heartbeat" in text, "the health line is still there"
+    for word in ("at_desk", "away", "sitting", "Desk"):
+        assert word not in text

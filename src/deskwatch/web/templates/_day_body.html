@@ -12,15 +12,15 @@
     <div class="split" aria-hidden="true">
       {% for b in buckets %}
       {% if b.seconds > 0 %}
-      <div style="background: {{ b.color }}; flex: {{ b.seconds }}"
+      <div data-counts="{{ b.name }}" style="flex: {{ b.seconds|round|int }}"
            title="{{ b.name }}: {{ b.human }}"></div>
       {% endif %}
       {% endfor %}
     </div>
     <div class="totals">
       {% for b in buckets %}
-      <span class="total">
-        <span class="dot" style="background: {{ b.color }}" aria-hidden="true"></span>
+      <span class="total" data-counts="{{ b.name }}">
+        <span class="dot" aria-hidden="true"></span>
         <span class="k">{{ b.name|capitalize }}</span>
         <span class="v">{{ b.human }}</span>
         <span class="muted small">{{ b.pct|round|int }}%</span>
@@ -28,11 +28,11 @@
       {% endfor %}
     </div>
     {% else %}
-    <p class="empty">Nothing recorded yet today.</p>
+    <p class="empty">{{ 'Nothing recorded yet today.' if is_today else 'Nothing was recorded on this day.' }}</p>
     {% endif %}
-    <p class="small muted" style="margin:14px 0 0">
-      {% if unknown_s > 0 %}<b>{{ unknown_human }}</b> was paused, dark or unrecognisable
-      &mdash; it is not counted as productive or wasted.{% endif %}
+    <p class="small muted note">
+      {% if unknown_s > 0 %}<b>{{ unknown_human }}</b> was paused, dark or unrecognisable.
+      It is not counted as productive or wasted.{% endif %}
       {% if off_human != '0 s' %} The tracker was off for <b>{{ off_human }}</b>.{% endif %}
       Desk time counts as <i>neutral</i> by default: the camera cannot tell working from
       browsing. Change that in <a href="/settings">Settings</a>.
@@ -41,57 +41,68 @@
 
   {% if uncertain %}
   <div class="panel">
-    <h2>Check these &mdash; {{ uncertain|length }}</h2>
-    <p class="small muted" style="margin:-6px 0 12px">
+    <h2>Check these <span class="muted small aside">{{ uncertain_total }} to look at</span></h2>
+    <p class="small muted lead">
       The camera was unsure about these, or they are activities it is not reliable at.
       One click fixes it, and your answer is final.
     </p>
-    {% for s in uncertain[:8] %}
-    {% with seg = s, row_prefix = 'check' %}{% include "_segment_row.html" %}{% endwith %}
+    {% for s in uncertain %}
+    {% with seg = s, row_prefix = 'check', pos = loop.index0 %}{% include "_segment_row.html" %}{% endwith %}
     {% endfor %}
+    {% if uncertain_total > uncertain|length %}
+    <p class="small muted note">
+      These are the {{ uncertain|length }} it was least sure about.
+      {{ uncertain_total - uncertain|length }} more will take their place as you fix them.
+    </p>
+    {% endif %}
   </div>
   {% endif %}
 
   <div class="panel">
-    <h2>Timeline</h2>
-    {# Purely visual; "Everything, in order" below is the accessible equivalent. #}
-    <p class="sr-only">
-      A visual timeline of the day. The full list of segments is in the
-      "Everything, in order" section below.
-    </p>
-    <div class="timeline" aria-hidden="true">
-      {% for b in bars %}
-      <div class="seg"
-           style="left: {{ '%.4f'|format(b.left) }}%; width: {{ '%.4f'|format(b.width) }}%; background: {{ b.color }}"
-           title="{{ b.title }}"></div>
-      {% endfor %}
-    </div>
-    <div class="ticks">
-      {% for h in ['00','03','06','09','12','15','18','21','24'] %}<span>{{ h }}</span>{% endfor %}
-    </div>
-  </div>
-
-  <div class="panel">
     <h2>Where the time went</h2>
-    {% for r in breakdown %}
-    <div class="brow">
-      <span class="dot" style="background: {{ r.color }}"></span>
-      <span class="bname">{{ r.label }}</span>
-      <span class="bbar"><span style="width: {{ r.pct }}%; background: {{ r.color }}"></span></span>
-      <span class="bval">{{ r.human }}</span>
-      <span class="btag {{ r.mapping }}">{{ r.mapping }}</span>
+    {% if lanes %}
+    <p class="sr-only">
+      One row per activity, with how long it took and what it counts as. The
+      drawing beside each row shows when in the day it happened; every stretch
+      is also listed with its times under "Everything, in order".
+    </p>
+    {# One row per activity, on one shared clock. The row's name says what it
+       is; colour only ever says what it counts as. #}
+    <div class="lanes">
+      {% for l in lanes %}
+      <div class="lane" data-activity="{{ l.activity }}" data-counts="{{ l.mapping }}">
+        <span class="lname">{{ l.label }}</span>
+        <span class="lval">{{ l.human }}</span>
+        <span class="counts"><span class="dot" aria-hidden="true"></span>{{ l.counts_as }}</span>
+        <span class="track" aria-hidden="true">
+          {%- for m in l.marks %}<i style="left:{{ m.left }}%;width:{{ m.width }}%" title="{{ m.title }}"></i>{% endfor -%}
+          {%- if now_pct is not none %}<b style="left:{{ now_pct }}%"></b>{% endif -%}
+        </span>
+      </div>
+      {% endfor %}
+      <div class="lane hours" aria-hidden="true">
+        <div class="axis">{% for t in ticks %}<span style="left:{{ t.left }}%">{{ t.label }}</span>{% endfor %}</div>
+      </div>
     </div>
+    <p class="legend small muted">
+      Colour shows what each activity counts as:
+      <span data-counts="productive"><span class="dot" aria-hidden="true"></span>productive</span>
+      <span data-counts="neutral"><span class="dot" aria-hidden="true"></span>neutral</span>
+      <span data-counts="wasted"><span class="dot" aria-hidden="true"></span>wasted</span>
+      <span data-counts="unknown"><span class="dot" aria-hidden="true"></span>not counted</span>
+      {% if now_pct is not none %}<span><span class="nowkey" aria-hidden="true"></span>now</span>{% endif %}
+    </p>
     {% else %}
-    <p class="empty">No activities recorded yet.</p>
-    {% endfor %}
+    <p class="empty">{{ 'No activities recorded yet.' if is_today else 'No activities were recorded on this day.' }}</p>
+    {% endif %}
   </div>
 
   <div class="panel">
     <h2>
       Everything, in order
       {% if total %}
-      <span class="muted small" style="text-transform:none; letter-spacing:0">
-        &mdash; you corrected {{ corrected }} of {{ total }} segments {{ 'today' if is_today else 'that day' }}
+      <span class="muted small aside">
+        you corrected {{ corrected }} of {{ total }} segments {{ 'today' if is_today else 'that day' }}
       </span>
       {% endif %}
     </h2>

@@ -196,3 +196,44 @@ def test_top_activities_ranks_the_day():
         Activity.AT_DESK.value,
         Activity.ON_PHONE.value,
     ]
+
+
+# --------------------------------------------------------------------------
+# Days older than the heartbeats that could prove the tracker was running
+# --------------------------------------------------------------------------
+
+
+def test_a_day_whose_heartbeats_were_pruned_keeps_its_segments():
+    """Heartbeats are pruned after a while; segments never are. A day with no
+    heartbeats left is not a day the tracker was off: it is a day we can no
+    longer say that about, and what was recorded must still be shown."""
+    start, end = local_day_bounds(date(2026, 5, 4), NY)
+    segments = [seg(start + 9 * HOUR, start + 11 * HOUR)]
+
+    lost = rollup_day(date(2026, 5, 4), segments, [], DEFAULT_MAPPING, NY)
+    assert lost.by_activity[Activity.AT_DESK.value] == 0, "what the bug looked like"
+
+    kept = rollup_day(
+        date(2026, 5, 4), segments, [], DEFAULT_MAPPING, NY, gaps_known_from=end
+    )
+    assert kept.by_activity[Activity.AT_DESK.value] == 2 * HOUR
+    assert kept.gaps == []
+    assert kept.by_activity[NO_DATA] == 0
+
+
+def test_a_day_the_pruning_cut_in_half_is_judged_only_on_the_half_with_heartbeats():
+    start, end = local_day_bounds(date(2026, 5, 4), NY)
+    noon = start + 12 * HOUR
+    segments = [
+        seg(start + 9 * HOUR, start + 11 * HOUR),                     # morning: no beats left
+        seg(start + 13 * HOUR, start + 14 * HOUR, Activity.EATING.value, 2),
+    ]
+    # Heartbeats survive from noon; the tracker ran 12:00-15:00, then was off.
+    beats = [noon + i * 60 for i in range(3 * 60 + 1)]
+
+    roll = rollup_day(
+        date(2026, 5, 4), segments, beats, DEFAULT_MAPPING, NY, gaps_known_from=noon
+    )
+    assert roll.by_activity[Activity.AT_DESK.value] == 2 * HOUR, "the morning is kept"
+    assert roll.by_activity[Activity.EATING.value] == HOUR
+    assert roll.gaps == [(noon + 3 * HOUR, end)], "the evening really was off"

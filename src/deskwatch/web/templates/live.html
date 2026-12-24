@@ -1,0 +1,103 @@
+{% extends "base.html" %}
+{% set page = 'live' %}
+{% block title %}Live &middot; DeskWatch{% endblock %}
+
+{% block content %}
+<div class="livepage" id="live-root"
+     data-yaw-limit="{{ limits.yaw }}" data-pitch-limit="{{ limits.pitch }}"
+     data-running="{{ 'no' if live.stale else 'yes' }}">
+
+  <section class="now" aria-labelledby="now-state">
+    {# The one sentence the whole page exists to say. Announced when it changes. #}
+    <h1 class="now-state" id="now-state" aria-live="polite">
+      {{ 'DeskWatch is not running' if live.stale else 'Waiting for the camera' }}
+    </h1>
+    <p class="now-for" id="now-for">
+      {% if live.stale %}Start it with <code>uv run deskwatch start</code>.{% endif %}
+    </p>
+
+    <ul class="now-also" id="now-also" aria-label="Also right now"></ul>
+
+    <dl class="now-facts">
+      <div>
+        <dt>Focused for</dt>
+        <dd id="focus-streak" class="num">0:00</dd>
+      </div>
+      <div>
+        <dt>Recorded as</dt>
+        <dd id="recorded-as">{{ live.label if not live.stale else 'Nothing' }}</dd>
+      </div>
+      <div>
+        <dt>Movement</dt>
+        <dd class="movement"><span class="meter" aria-hidden="true"><i id="move-bar"></i></span>
+            <span id="move-text">still</span></dd>
+      </div>
+    </dl>
+
+    <div class="now-controls">
+      <button type="button" id="pause-btn" {{ 'disabled' if live.stale }}>
+        {{ 'Resume' if live.paused else 'Pause' }}
+      </button>
+      <button type="button" id="recentre-btn" {{ 'disabled' if live.stale }}
+              title="Use the way you are facing now as the screen">
+        I am facing my screen now
+      </button>
+    </div>
+    <p class="small muted" id="control-note" role="status"></p>
+  </section>
+
+  <figure class="stage" aria-label="A figure drawn from what the camera sees">
+    <canvas id="stage" width="960" height="540"></canvas>
+    <figcaption>
+      <span id="stage-note">A drawing made from body points, not a picture: the camera picture never
+        leaves the tracker. The small square shows where your head points. Inside its dashed box
+        counts as facing the screen.</span>
+      <span class="num" id="stage-rate"></span>
+    </figcaption>
+  </figure>
+
+  <section class="tape" aria-labelledby="tape-title">
+    <div class="row head">
+      <h2 id="tape-title">Where your head pointed</h2>
+      <span class="grow"></span>
+      <div class="seg" role="group" aria-label="How much time to show">
+        <button type="button" data-window="60" aria-pressed="false">1 min</button>
+        <button type="button" data-window="120" aria-pressed="true">2 min</button>
+        <button type="button" data-window="600" aria-pressed="false">10 min</button>
+      </div>
+    </div>
+    <canvas id="tape" width="1200" height="300" role="img"
+            aria-label="A moving chart of head direction and attention. The same moments are listed below."></canvas>
+    <p class="legend small">
+      <span class="key" data-counts="productive"><span class="dot"></span>facing the screen</span>
+      <span class="key" data-counts="neutral"><span class="dot"></span>looking somewhere else</span>
+      <span class="key" data-counts="wasted"><span class="dot"></span>phone in hand</span>
+      <span class="key" data-counts="unknown"><span class="dot"></span>turned away or face hidden</span>
+      <span class="key">blank: nobody in view</span>
+    </p>
+  </section>
+
+  <section class="tally" aria-labelledby="tally-title">
+    <h2 id="tally-title">Today so far</h2>
+    <dl class="figures" id="tally">
+      <div><dt>Focused</dt><dd class="num" id="t-focused">{{ focus.focused }}</dd>
+           <dd class="small muted" id="t-share">{{ focus.share_pct }}% of {{ focus.watched }} in view</dd></div>
+      <div><dt>Longest stretch</dt><dd class="num" id="t-longest">{{ focus.longest }}</dd>
+           <dd class="small muted">without a look away over {{ limits.glance|int }} s</dd></div>
+      <div><dt>Looked away</dt><dd class="num" id="t-aways">{{ focus.look_aways }}</dd>
+           <dd class="small muted">times, long enough to break focus</dd></div>
+      <div><dt>Phone</dt><dd class="num" id="t-phone">{{ focus.phone_pickups }}</dd>
+           <dd class="small muted" id="t-phone-time">pick-ups, {{ focus.phone }} in hand</dd></div>
+    </dl>
+  </section>
+
+  <section class="moments" aria-labelledby="moments-title">
+    <h2 id="moments-title">Moments</h2>
+    <p class="small muted">Everything it noticed, newest first, timed to the second.
+      <a href="/moments.csv">Download today's as a spreadsheet file</a>.</p>
+    <ol id="moments" class="momentlist"></ol>
+    <p class="empty" id="moments-empty">Nothing yet. Moments appear here as they end.</p>
+  </section>
+</div>
+<script src="/static/live.js?v={{ asset_v }}" defer></script>
+{% endblock %}

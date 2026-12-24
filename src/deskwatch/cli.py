@@ -69,7 +69,23 @@ def cmd_calibrate(args) -> int:
         return 1
 
 
+def _calm_idle_threads() -> None:
+    """Tell the maths library's idle worker threads to sleep, not spin.
+
+    Must run before torch is imported. By default (Intel's OpenMP runtime, which
+    is what torch uses on Windows and on Intel Linux) a worker thread that has
+    finished its share keeps a core busy for another 200 ms in case more work
+    arrives. With one frame a second that is most of every second, on every
+    thread: measured here at 130-170% of a core, against 24-32% with the
+    threads put to sleep, for the same result. `setdefault`, so a value you
+    set yourself wins.
+    """
+    os.environ.setdefault("KMP_BLOCKTIME", "0")
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
+
 def cmd_tracker(args) -> int:
+    _calm_idle_threads()
     from . import logging_setup, tracker
 
     data_dir = _data_dir(args)
@@ -135,14 +151,14 @@ def cmd_start(args) -> int:
 
             if not config.is_calibrated:
                 log.warning(
-                    "no zones drawn: most activities cannot be detected until you "
-                    "run `deskwatch calibrate`"
+                    "no zones drawn: sitting at the camera counts as being at your "
+                    "desk; run `deskwatch calibrate` to tell other places apart"
                 )
             url = f"http://{config.web_host}:{config.web_port}"
             print(f"DeskWatch running. Dashboard: {url}")
             print("Stop it with Ctrl+C here, or `uv run deskwatch stop` from anywhere.")
             if getattr(args, "open", False):
-                _open_browser_soon(url)
+                _open_browser_soon(f"{url}/live")
             passthrough = ["--data-dir", str(data_dir)] if args.data_dir else []
             return supervisor.run(data_dir, passthrough)
     except AlreadyRunning:
@@ -412,6 +428,7 @@ def cmd_demo(args) -> int:
 
 def cmd_spike(args) -> int:
     """Sanity check: print what the camera understands, once a second."""
+    _calm_idle_threads()
     from . import camera as cam
     from .detector import Perception, resolve_weights
     from .observations import Observer, frame_stats, motion_energy

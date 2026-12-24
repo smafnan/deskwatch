@@ -172,6 +172,15 @@ WAKE_WINDOW_S = 300
 #: lying person was seen this recently; movement in a room with nobody lying
 #: in it (someone walking in) is never mistaken for a sleeper stirring.
 SLEEPER_MEMORY_S = 30
+#: The pose model loses people who are lying down under a blanket, sometimes
+#: for a long while. Someone who was asleep and can no longer be seen is still
+#: asleep as long as nothing moves where they lay -- but only for this long
+#: without a single sighting, so that a hold that is wrong (they left unseen)
+#: costs half an hour and not a day. NOT TUNED ON REAL FOOTAGE.
+SLEEPER_HOLD_MAX_S = 30 * 60
+#: Seen up (not lying where they slept) on this many ticks in a row, the
+#: sleeper is up, and leaving the frame after that is leaving.
+SLEEPER_UP_TICKS = 3
 
 
 @dataclass(frozen=True)
@@ -248,6 +257,8 @@ def classify_activity(
     objects: Sequence[DetectedObject],
     motion: float,
     still_seconds: float,
+    tv_zone_drawn: bool = False,
+    no_zones_drawn: bool = False,
 ) -> Verdict:
     """Fuse the signals into one activity.
 
@@ -255,7 +266,9 @@ def classify_activity(
     (a point can be in more than one). `motion` is 0-1 frame-difference energy
     measured inside this person's box (see Observer.observe; whole-frame is the
     fallback on the first tick). `still_seconds` is how long they have been
-    under MOTION_STILL.
+    under MOTION_STILL. `tv_zone_drawn` says a TV zone exists in the room at
+    all (it marks the screen, so nobody ever sits inside it). `no_zones_drawn`
+    says the user drew no zones whatsoever.
     """
     if person is None:
         return Verdict(Activity.AWAY, 0.95, "nobody visible in frame")
@@ -307,6 +320,20 @@ def classify_activity(
             "seated in the desk zone"
             + (" with a laptop/keyboard visible" if visible & DESK_OBJECTS else ""),
         )
+    # A standing desk. Standing still is the point: walking through the desk
+    # zone is on its way somewhere else, and falls through to the rules below.
+    if (
+        ZoneKind.DESK.value in zoneset
+        and posture is Posture.STANDING
+        and motion < MOTION_ACTIVE
+    ):
+        conf = 0.75 if visible & DESK_OBJECTS else 0.55
+        return Verdict(
+            Activity.AT_DESK,
+            conf,
+            "standing at the desk"
+            + (" with a laptop/keyboard visible" if visible & DESK_OBJECTS else ""),
+        )
 
     # --- Kitchen ------------------------------------------------------------
     if ZoneKind.KITCHEN.value in zoneset and posture is Posture.STANDING:
@@ -324,12 +351,31 @@ def classify_activity(
     if held & FOOD_OBJECTS:
         return Verdict(Activity.EATING, 0.55, "food or crockery in hand")
 
-    # --- TV -----------------------------------------------------------------
-    # "Sitting on the couch, not on your phone" is really all we can see. We
-    # only call it TV if the couch zone is defined and you are settled into it.
+    # --- Couch --------------------------------------------------------------
+    # "Sitting on the couch, not on your phone" is really all we can see. It is
+    # called TV, and how sure depends on whether there is any sign of one.
     if ZoneKind.COUCH.value in zoneset and posture in (Posture.SITTING, Posture.LYING):
-        conf = 0.7 if "tv" in visible or ZoneKind.TV.value in zoneset else 0.5
-        return Verdict(Activity.WATCHING_TV, conf, "settled on the couch")
+        if (
+            posture is Posture.LYING
+            and still_seconds >= SLEEP_STILL_S
+            and motion < MOTION_STILL
+        ):
+            return Verdict(
+                Activity.SLEEPING,
+                0.7,
+                f"lying still on the couch for {int(still_seconds // 60)} min",
+            )
+        if "tv" in visible:
+            return Verdict(Activity.WATCHING_TV, 0.7, "settled on the couch, TV in view")
+        if tv_zone_drawn:
+            return Verdict(
+                Activity.WATCHING_TV, 0.6, "settled on the couch (the room has a TV zone)"
+            )
+        return Verdict(
+            Activity.WATCHING_TV,
+            0.45,
+            "settled on the couch; no TV in view, so this is a guess",
+        )
 
     # --- Exercise -----------------------------------------------------------
     if motion >= MOTION_ACTIVE and posture in (Posture.STANDING, Posture.KNEELING):
@@ -337,11 +383,46 @@ def classify_activity(
             return Verdict(Activity.EXERCISING, 0.8, "moving hard in the exercise zone")
         return Verdict(Activity.EXERCISING, 0.45, "standing and moving a lot")
 
+    if ZoneKind.EXERCISE.value in zoneset and posture is Posture.LYING:
+        return Verdict(Activity.EXERCISING, 0.55, "on the floor in the exercise zone")
+
+    # --- On the bed, but not lying down. ------------------------------------
+    if ZoneKind.BED.value in zoneset and posture is Posture.SITTING:
+        return Verdict(Activity.IN_BED_AWAKE, 0.6, "sitting on the bed")
+
+    # --- No zones drawn at all. ---------------------------------------------
+    # A camera nobody drew zones for is almost always a webcam on a desk, and
+    # sitting in front of it is taken as being at that desk. It says so, and it
+    # is less sure than a drawn desk zone would be. With even one zone drawn
+    # this rule is off: then "seated somewhere unmarked" means just that.
+    if no_zones_drawn and (
+        posture is Posture.SITTING
+        or (posture is Posture.UNKNOWN and visible & DESK_OBJECTS)
+    ):
+        return Verdict(
+            Activity.AT_DESK,
+            0.7 if visible & DESK_OBJECTS else 0.6,
+            "seated in front of the camera"
+            + (" with a laptop/keyboard visible" if visible & DESK_OBJECTS else "")
+            + " (no zones are drawn, so this is taken as your desk)",
+        )
+
     # --- Nothing specific, but you are here. --------------------------------
     if posture is Posture.STANDING:
         return Verdict(Activity.MOVING_ABOUT, 0.6, "standing or walking around")
     if posture is Posture.SITTING:
-        return Verdict(Activity.MOVING_ABOUT, 0.4, "seated, outside any known zone")
+        where = next(iter(sorted(zoneset)), None)
+        return Verdict(
+            Activity.MOVING_ABOUT,
+            0.4,
+            f"seated in the {where} zone, doing nothing it can name"
+            if where
+            else "seated, outside any known zone",
+        )
+    if posture is Posture.LYING:
+        return Verdict(
+            Activity.UNKNOWN, 0.3, "lying down outside the bed and couch zones"
+        )
 
     return Verdict(Activity.UNKNOWN, 0.2, "visible, but nothing recognisable")
 

@@ -34,11 +34,19 @@ WARMUP_FRAMES = 5
 #: tracker can use. This is not motion-gating or low-power sampling: the FSM
 #: still ticks at 1 Hz on a fresh frame, every second, unconditionally.
 CAPTURE_INTERVAL_S = 0.2
+#: The live view asks for a shorter interval while someone is being watched
+#: (CaptureThread.interval). Never shorter than this, whatever is asked: a
+#: source that answers instantly must not spin a core.
+MIN_CAPTURE_INTERVAL_S = 1 / 60
 
 CAMERA_OK = "ok"
 CAMERA_BUSY = "busy"
 CAMERA_DISCONNECTED = "disconnected"
 CAMERA_RELEASED = "released"
+#: Written to the status row by a tracker that is shutting down cleanly. Not a
+#: state of the camera: it is how the dashboard knows at once that nothing is
+#: running, instead of waiting for the status to go stale.
+TRACKER_STOPPED = "stopped"
 
 
 def _backends() -> list[int]:
@@ -106,7 +114,28 @@ class Camera:
         if not self._cap.grab():
             return None
         ok, frame = self._cap.retrieve()
-        return frame if ok else None
+        if not ok:
+            return None
+        return self._fit(frame)
+
+    def _fit(self, frame):
+        """Shrink a frame the driver made bigger than it was asked for.
+
+        Asking for 1280x720 is only a request: some cameras (and Windows'
+        Media Foundation with some drivers) hand back 1920x1080 regardless.
+        Every later step costs in proportion to the pixels, so the size that
+        was asked for is enforced here.
+        """
+        h, w = frame.shape[:2]
+        if w <= self.max_width and h <= self.max_height:
+            return frame
+        import cv2
+
+        scale = min(self.max_width / w, self.max_height / h)
+        size = (max(1, round(w * scale)), max(1, round(h * scale)))
+        # Plain linear: a third of the cost of the "best" shrink, and the models
+        # resize the picture again to their own size anyway.
+        return cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
 
     def release(self) -> None:
         if self._cap is not None:
@@ -180,7 +209,15 @@ class CaptureThread:
     The bounded queue plus drop-oldest is the whole backpressure story: inference
     at 1 Hz is far slower than capture, and we would rather throw a frame away
     than let the capture thread block on a full queue.
+
+    The thread that opens the device is the thread that releases it. stop()
+    cannot interrupt an open() that is still in progress (some cameras take
+    longer to open than stop() is prepared to wait), so a thread that was told
+    to stop lets go of the device itself the moment open() returns.
     """
+
+    #: How long stop() waits for the capture thread before going on without it.
+    STOP_JOIN_S = 5.0
 
     def __init__(self, source: FrameSource) -> None:
         self.source = source
@@ -188,19 +225,41 @@ class CaptureThread:
         self.status = CAMERA_DISCONNECTED
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        #: A thread stop() gave up waiting for. It is still inside open().
+        self._lingering: threading.Thread | None = None
         self._backoff = RECONNECT_MIN_S
+        #: Seconds between pulls. The tracker shortens this while it is looking
+        #: several times a second, and puts it back when it is not.
+        self.interval = CAPTURE_INTERVAL_S
 
     def start(self) -> None:
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="capture", daemon=True)
+        # One stop flag per thread. Clearing a shared flag would wake up a
+        # thread that had been told to stop but had not noticed yet, and there
+        # would be two threads on one device.
+        stop = threading.Event()
+        previous = self._lingering
+        if previous is not None and not previous.is_alive():
+            previous = self._lingering = None
+        self._stop = stop
+        self._thread = threading.Thread(
+            target=self._run, args=(stop, previous), name="capture", daemon=True
+        )
         self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-            self._thread = None
-        self.source.release()
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(timeout=self.STOP_JOIN_S)
+            if thread.is_alive():
+                log.warning(
+                    "the camera is still opening; it will be released the "
+                    "moment that finishes"
+                )
+                self._lingering = thread
+        if self._lingering is None or not self._lingering.is_alive():
+            self._lingering = None
+            self.source.release()
         self.status = CAMERA_RELEASED
         self._drain()
 
@@ -218,29 +277,58 @@ class CaptureThread:
         except queue.Empty:
             return None
 
-    def _run(self) -> None:
+    def _run(
+        self, stop: threading.Event, previous: threading.Thread | None = None
+    ) -> None:
+        # An earlier thread may still be inside open(). Wait until it has let
+        # go: its release would otherwise close the device under this thread.
+        while previous is not None and previous.is_alive():
+            previous.join(timeout=0.1)
+            if stop.is_set():
+                return
+        try:
+            self._capture(stop)
+        finally:
+            try:
+                self.source.release()
+            except Exception:
+                log.exception("camera release failed")
+
+    def _report(self, stop: threading.Event, status: str) -> None:
+        """Publish the camera state -- unless this thread has been stopped, in
+        which case stop() has already said "released" and that stands."""
+        if not stop.is_set():
+            self.status = status
+
+    def _capture(self, stop: threading.Event) -> None:
         opened = False
-        while not self._stop.is_set():
+        while not stop.is_set():
             if not opened:
                 try:
                     opened = self.source.open()
                 except Exception:
                     log.exception("camera open failed")
                     opened = False
+                if stop.is_set():
+                    # Stopped while the device was still opening (a pause, or
+                    # a shutdown). Do not report it as working, do not read
+                    # from it: _run lets go of it.
+                    return
                 if not opened:
-                    self.status = CAMERA_DISCONNECTED
+                    self._report(stop, CAMERA_DISCONNECTED)
                     log.warning(
                         "camera unavailable; retrying in %.0fs "
                         "(is another app using it, or is camera permission off?)",
                         self._backoff,
                     )
-                    if self._stop.wait(self._backoff):
+                    if stop.wait(self._backoff):
                         return
                     self._backoff = min(self._backoff * 2, RECONNECT_MAX_S)
                     continue
-                self.status = CAMERA_OK
+                self._report(stop, CAMERA_OK)
                 self._backoff = RECONNECT_MIN_S
 
+            began = time.monotonic()
             try:
                 frame = self.source.read()
             except Exception:
@@ -252,13 +340,22 @@ class CaptureThread:
                 log.warning("camera read returned nothing; reopening")
                 self.source.release()
                 opened = False
-                self.status = CAMERA_DISCONNECTED
+                self._report(stop, CAMERA_DISCONNECTED)
                 continue
 
-            self._offer(frame)
-            # Pace the loop. wait() returns early on stop, so shutdown stays snappy.
-            if self._stop.wait(CAPTURE_INTERVAL_S):
-                return
+            if not stop.is_set():
+                self._offer(frame)
+            # Pace the loop, counting the read itself as part of the interval.
+            remaining = max(self.interval, MIN_CAPTURE_INTERVAL_S) - (time.monotonic() - began)
+            if remaining > 0.05:
+                # wait() returns early on stop, so shutdown stays snappy.
+                if stop.wait(remaining):
+                    return
+            elif remaining > 0:
+                # A short wait has to be an exact one, and Event.wait is only
+                # good to about 16 ms on Windows: it would turn twelve reads a
+                # second into nine.
+                time.sleep(remaining)
 
     def _offer(self, frame) -> None:
         """Never block. If the consumer is behind, throw away the oldest frame."""

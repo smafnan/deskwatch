@@ -7,8 +7,13 @@ It works out what you're doing — at your desk, sleeping, praying, cooking, on 
 watching TV — and shows you a timeline of your day, split into productive, neutral, and
 wasted. You decide which is which.
 
+While you sit in front of it, the **Live** page follows you several times a second: a
+figure drawn from your body points, which way your head is turned, a phone in your hand,
+a hand at your face — and it writes down every look away and every phone pick-up to the
+second, so you can see how long you really stayed on the screen.
+
 It runs entirely on your machine. It **never writes a frame, an image, or a video to
-disk**, and it makes **no network calls at runtime**.
+disk**, and once set up it **sends nothing off your computer**.
 
 ```
 ┌─ Now ──────────────────────────────────────────────────────────┐
@@ -40,18 +45,21 @@ So DeskWatch does not pretend. **Desk time counts as `neutral` by default**, not
 productive. If you want it counted as productive, you say so in Settings — that's your
 call to make, not the camera's.
 
-Everything else, it genuinely can see. Here's the honest accuracy picture:
+Everything else, it genuinely can see. Here is how each call is made and what to expect
+from it. **None of this has been measured on recorded footage yet**: the right-hand column
+is what the rules should give, not a test result. Your own corrections are the real
+measurement — the CSV export shows what the camera guessed next to what you said.
 
-| Activity | How it knows | How much to trust it |
+| Activity | How it knows | What to expect |
 |---|---|---|
-| **Away** | nobody in frame | **Very high** |
-| **Sleeping** | lying in the bed zone, still for 5+ min | **Very high** — *with the lights on*. In a dark room a normal webcam sees nothing, so overnight sleep records as `Unobserved`, not `Sleeping` — honestly, but perhaps not what you expected |
-| **At desk** | sitting in the desk zone | **Very high** |
-| **Praying** | kneeling/standing on the prayer-mat zone | **High** |
-| **Cooking** | standing in the kitchen zone | **High** — really means "you're in the kitchen" |
-| **In bed (awake)** | lying in bed, still moving | **High** |
-| **Exercising** | standing + lots of motion | Medium |
-| **Watching TV** | settled on the couch | Medium — it's really "you're on the couch" |
+| **Away** | nobody in frame for a full minute | Dependable — but someone the camera cannot see (behind furniture, out of shot) is "away" to it |
+| **Sleeping** | lying in the bed zone, still for 5+ min; lying still on the couch counts too | Dependable *with the lights on*. In a dark room a normal webcam sees nothing, so overnight sleep records as `Unobserved`, not `Sleeping` — honestly, but perhaps not what you expected |
+| **At desk** | sitting, or standing still, in the desk zone | Dependable — and it only ever means "you are at the desk", never "you are working" |
+| **Praying** | kneeling/standing on the prayer-mat zone | Good |
+| **Cooking** | standing in the kitchen zone | Good — really means "you're in the kitchen" |
+| **In bed (awake)** | lying in bed and still moving, or sitting on the bed | Good |
+| **Exercising** | standing + lots of motion; or lying on the floor in the exercise zone | Medium |
+| **Watching TV** | settled on the couch | Medium — it's really "you're on the couch". It is surer with a TV in view or a TV zone drawn; with neither it says so, and the segment lands in "Check these" |
 | **Eating** | bowl/cup/spoon near you | **Low–medium** — the model often misses food |
 | **On phone** | phone detected near your wrist | **Low at first** — see below |
 
@@ -146,16 +154,19 @@ fact. "Asleep" with no bed zone would be a guess — so DeskWatch won't make it.
 
 | Draw this | And DeskWatch can detect |
 |---|---|
-| **Desk** | at desk |
-| **Bed** | sleeping, in bed awake, on phone in bed |
+| **Desk** | at desk (sitting or standing) |
+| **Bed** | sleeping, in bed awake (lying or sitting), on phone in bed |
 | **Prayer mat** | praying |
 | **Kitchen** | cooking |
-| **Couch** (+ **TV**) | watching TV |
+| **Couch** (+ **TV**) | watching TV, asleep on the couch |
 | **Dining table** | eating |
 | **Exercise area** | exercising |
 
-**Without zones, it can only detect away, moving about, and on phone.** That's it. Draw
-your zones.
+**Without zones**, sitting in front of the camera is taken as being at your desk (it
+says so in its reason, and is less sure than a drawn desk zone would make it), and it can
+still tell away, moving about and on phone. Everything else in the table needs its zone.
+`calibrate` will not let you save an outline you forgot to add, and asks twice before
+saving none at all.
 
 Point the camera so it can see as much of the room as possible — ideally from a high
 corner looking down, so it sees your body and not just your head. (A laptop webcam only
@@ -183,6 +194,11 @@ To keep everything somewhere other than the default data directory, put `--data-
 *before* the command (`uv run deskwatch --data-dir D:\dw start`), or set
 `DESKWATCH_DATA_DIR`.
 
+The logs say that DeskWatch is running, not what you were doing: one line a minute with
+the frame rate and the camera's state. Set `DESKWATCH_LOG_LEVEL=DEBUG` when something needs
+looking into, and the tracker's log then names every activity it decides on. Deleting
+history empties that log either way.
+
 **Ctrl+Alt+P** pauses and resumes from anywhere (needs Accessibility permission; if it's
 not granted, the dashboard button does the same job). If you would rather DeskWatch did
 not hook the keyboard at all, set `"hotkey_enabled": false` in `config.json` in the data
@@ -195,10 +211,59 @@ starting DeskWatch yourself, or starting the computer the next day, begins unpau
 **Covering the lens** is the other pause. DeskWatch sees the covered lens and records
 `Paused` — never `Away`. Uncover it and it resumes in about three seconds.
 
+### The Live page
+
+`uv run deskwatch start --open` opens it. It shows, as it happens:
+
+- **What you are doing this instant**, in words: facing the screen, looking left, looking
+  down, on your phone, having a drink, turned away, nobody in view — and for how long.
+- **A figure drawn from your body points**, with a short trail behind every movement and
+  a beam for where your head points. It is a drawing, not video: the page is never sent a
+  picture, only numbers.
+- **The aim square**: a dot for where your head points. Inside the dashed box counts as
+  facing the screen; outside it a look counts as a look.
+- **A moving chart** of the last one, two or ten minutes: head left/right and up/down as
+  two pen lines, and under them a band showing what each second counted as.
+- **Today so far**: time focused, the longest stretch without looking away for more than
+  three seconds, how often you looked away, how often you picked up the phone.
+- **Moments**: every one of those, newest first, timed to the second. `Download` gives
+  the day as a spreadsheet file (`/moments.csv`).
+
+"Facing the screen" is measured from the way you usually face. DeskWatch takes the
+first second it sees you as a start, and moves to wherever you go on to face for clearly
+longer — so sitting down while glancing at the door does not make the door your screen,
+and a camera off to one side is allowed for. Early in a sitting that takes seconds; after
+half an hour of work, a look away has to last many minutes before it is taken for a new
+place to work. When you move your chair or the camera, press **I am facing my screen
+now** and it is right at once.
+
+Be clear about what this is. It is **where your head points**, worked out from five points
+on your face (nose, eyes, ears). It is not eye tracking: eyes that move while the head
+stays still are not seen. And "focused" means *facing the screen*, nothing more — the
+camera cannot tell work from a video.
+
+### Reading the dashboard
+
+- **How the day went** — one bar: productive, neutral, wasted.
+- **Where the time went** — one row per activity, drawn across the day from midnight to
+  midnight, with its total and what it counts as. A dashed line marks now.
+- **Everything, in order** — the same day as a list with exact times. Nothing is left out:
+  what is still in progress and the stretches the tracker was off are rows too.
+- **History** — the last 7, 30 or 90 days, one row a day; each row opens that day.
+
+**Colour means one thing only: what an activity counts as.** Teal is productive, blue is
+neutral, red is wasted, and an empty outline is time that is not counted (paused, dark,
+unknown, tracker off). Activities are told apart by their names, not by a colour each —
+fourteen colours cannot be told apart, and the three that are used were picked so that
+people with red-green colour blindness can tell them apart as well.
+
 ### Correcting it
 
 Every segment has a **"Not right?"** button. One click, pick the real activity, done. Your
 answer always wins, and it's final.
+
+What you are doing right now is listed as *in progress*. It can be corrected once it has
+ended and been saved, not before.
 
 The Today page opens with a **"Check these"** list at the top: the segments it was least
 sure about, and the activities it's known to be shaky at. That's your 30-second daily
@@ -206,8 +271,9 @@ review. Everything else, leave alone.
 
 ### Deciding what "wasted" means
 
-**Settings → What counts as what.** Every activity maps to *productive*, *neutral*, or
-*wasted*, and it's yours to set. Defaults worth knowing:
+**Settings → What counts as what.** Every activity maps to *productive*, *neutral*,
+*wasted* or *not counted*, and it's yours to set — one list, one Save. Defaults worth
+knowing:
 
 - **At desk → neutral.** The camera can't tell working from browsing. Set it to productive
   only if you mean it.
@@ -250,11 +316,21 @@ DeskWatch if it crashes, not if you stopped it on purpose.
   anywhere in the codebase, and `tests/test_no_image_writes.py` **parses the syntax tree of
   every source file on every test run** to keep it that way.
 - Frames are processed in memory and thrown away. All that's ever saved: timestamped
-  activity segments, your corrections, your settings, and text logs.
-- **Zero network calls at runtime.** Verified: the tracker process holds **no TCP sockets at
-  all**. The dashboard listens on `127.0.0.1` only. htmx is bundled in the repo, not loaded
-  from a CDN. Ultralytics telemetry is switched off in code, and models load from an
-  absolute local file path (loading by *name* is what makes Ultralytics phone home).
+  activity segments, your corrections, your settings, text logs, and **moments** — lines
+  like "looked left, 16:42:07 to 16:42:10" or "phone in hand, 12 s". Moments are kept for
+  90 days and then dropped.
+- **The Live page is fed numbers, never pictures.** A reading is about a kilobyte: body
+  points, two head angles, a few words. The tracker hands it to the dashboard over a
+  connection that never leaves this computer (`127.0.0.1`), and the dashboard keeps only
+  the newest reading and ten minutes of head angles, in memory, gone when it stops. Only
+  the tracker can feed it (a key kept in the data folder), and no other website's script
+  can listen to it.
+- **Nothing leaves the computer at runtime.** The one connection the tracker makes is that
+  one, to its own dashboard on `127.0.0.1`. The dashboard listens on `127.0.0.1` only.
+  htmx is bundled in the repo, not loaded from a CDN. Ultralytics telemetry is switched
+  off in code, its start-up internet check is switched off (`YOLO_OFFLINE`), and models
+  load from an absolute local file path (loading by *name* is what makes Ultralytics
+  phone home).
 - The **only** step that uses the network is `deskwatch setup` — and the model weights it
   fetches are pinned to a fixed release and verified against SHA256 hashes committed in
   this repo, because `.pt` files are pickles and loading a pickle executes code.
@@ -263,6 +339,15 @@ DeskWatch if it crashes, not if you stopped it on purpose.
   via DNS rebinding). Every request is checked: foreign `Host` headers are refused, and
   mutating requests with a cross-origin `Origin`/`Referer` are rejected — so no page you
   visit can pause your tracker, falsify a segment, or delete your history.
+
+**Delete means gone.** Deleting a day, or everything, in Settings also deletes that
+time's moments, makes the running tracker drop what it is holding in memory for that time
+(otherwise the activity in progress would be written back a moment later), tells an open
+Live page to stop showing it, empties the tracker's log, and overwrites
+the freed space in the database file rather than just marking it free. That normally
+happens on the spot; if the database is busy at that instant, its side file is cleared at
+the next routine clean-up instead. What it cannot reach: backups you have made, and
+whatever your disk or file system keeps on its own (snapshots, an SSD's spare blocks).
 
 The database is plain SQLite. That's fine for what it holds — no images, no content, just
 "you were at your desk from 09:00 to 11:30". If you want it encrypted later, swap
@@ -279,7 +364,10 @@ to know.
 Once a second, every second:
 
 1. Grab the newest frame (buffer size 1, grab/retrieve — so the sample is fresh, not stale).
-2. **Pose model** finds people and their 17 body keypoints.
+2. **Pose model** finds people and their 17 body keypoints. If there is more than one
+   person, it follows one: whoever is in one of your zones, and then the same person from
+   one second to the next, rather than whoever looks biggest. (It still has no idea *who*
+   anyone is.)
 3. **Object model** looks for a phone, laptop, keyboard, cup, bowl, book, TV.
 4. **Posture** is computed from keypoint geometry — standing / sitting / lying / kneeling.
    Pure maths, no model. (Lying = your torso is more horizontal than vertical. Kneeling =
@@ -292,7 +380,34 @@ Once a second, every second:
    kindly, because sleeping people move: rolling over does not end the night. Only
    movement that looks like being awake does — more than 15 seconds of it in one go, or
    four separate movements within five minutes.
+   If the camera stops seeing you once you are asleep (a blanket over your head is
+   enough), the night carries on for as long as nothing moves where you were lying, up to
+   30 minutes at a stretch. After that it stops claiming to know.
 7. **The state machine** turns noisy per-second guesses into clean segments.
+
+Between those once-a-second looks, while someone is in view, the tracker takes **fast
+looks**: the pose model alone, on a smaller picture — about ten a second while a Live page
+is open, about four a second otherwise, two a second in an empty room.
+
+- **Head direction** comes from the nose, eyes and ears: how far the nose sits from the
+  middle of the eyes gives left/right, how far it sits below them gives up/down, both
+  measured in eye-distances so that sitting nearer or further changes nothing. When one
+  eye is hidden the head is in profile; when the face is gone but the shoulders are there
+  it is turned away.
+- **Your usual direction** starts as the first second's, is followed slowly as you
+  slump or shift, and is moved outright if your head points somewhere else for clearly
+  longer (one and a half times as long, over the last half hour). So a camera off to one
+  side does not read as "looking left" all day, and a wrong first second corrects itself.
+- A look has to pass a limit (20° sideways, 16° up or down) and hold for a third of a
+  second to count, and must come most of the way back to end. That stops a head resting
+  on the edge of a limit from flickering between two names.
+- The body points are smoothed so the figure does not shake, without making it lag
+  behind a real movement.
+- What is stored is **runs**: "looked left from 16:42:07 to 16:42:10" is one row, however
+  many looks it took to see it.
+
+The activity record above is unchanged by all this: it is still decided once a second,
+by the same rules.
 
 ### The state machine
 
@@ -303,7 +418,8 @@ be tested exhaustively without a camera.
 - A new activity commits only after winning **≥70% of the last 10 seconds**. That kills
   flicker.
 - **Away** additionally needs a **full minute** of an empty room — walking out of shot for
-  20 seconds isn't leaving.
+  20 seconds isn't leaving. One stray one-second "person" in that minute (the model
+  mistaking a coat on a chair) does not restart the count; two seconds in a row do.
 - Commits are **backdated** to when you actually moved, not to when the machine made up its
   mind. Segments are contiguous: no gaps, no overlaps.
 - **Segments under 30 s are absorbed** into their neighbours, so a 20-second trip to the
@@ -319,6 +435,10 @@ be tested exhaustively without a camera.
   "I left the room", and the report shouldn't claim otherwise.
 - **A covered lens is not "away".** It's `Paused`.
 
+Two of the numbers above are first guesses that have not been tuned on real footage: how
+long an unseen sleeper still counts as asleep (30 minutes, `SLEEPER_HOLD_MAX_S`) and how
+many stray sightings an empty room forgives (one, `AWAY_IGNORED_SIGHTING_TICKS`).
+
 ---
 
 ## Reliability
@@ -328,7 +448,14 @@ be tested exhaustively without a camera.
 - **A crash never corrupts data.** Every write is a short transaction, and the open segment's
   start is saved every single tick. On restart, the orphaned segment is closed at the last
   heartbeat and the gap shows as "tracker off".
-- Camera unplugged? It reopens with exponential backoff and doesn't crash.
+- Camera unplugged? It reopens with exponential backoff and doesn't crash. An outage of
+  more than two and a half minutes closes the segment that was open when it began, so the
+  outage is never added to it.
+- The once-a-second pace runs on a clock that cannot be set, so changing the computer's
+  time does not stall the tracker. If the time is set back, the segment in progress is
+  closed where it was and a new one starts.
+- A Pause or Resume only ever reaches a tracker that is running. One clicked while
+  DeskWatch is off is dropped, not saved up for the next start.
 - Times are stored as UTC and converted to local only when drawn. A day is a *local*
   calendar day; midnight-crossing segments are split; a DST day really is 23 or 25 hours
   long in the totals.
@@ -341,10 +468,37 @@ be tested exhaustively without a camera.
 
 ### CPU
 
-About **20–25% of one core** (~3% of an 8-core Mac). Roughly half of that is just the cost
-of *having a webcam open* on macOS — it doesn't drop with lower resolution or a slower read
-rate, and it's the same whether or not we do any AI at all. The rest is the two models,
-which take ~120 ms per second.
+Measured on one Windows laptop (Intel Core Ultra 7 258V, 8 threads, no graphics card
+used), December 2026:
+
+| What is happening | Looks a second | Tracker's processor use | Memory |
+| --- | --- | --- | --- |
+| Empty room, real webcam | 2 | 44% of one core (5.5% of the processor) | 640 MB |
+| Someone in view, no Live page open | about 4 | 59% of one core (7%) | 445 MB |
+| Someone in view, Live page open | about 10 | 101% of one core (13%) | 445 MB |
+
+The last two rows are the real tracker loop and the real models with a still photo of a
+person standing in for the webcam, because nobody was in front of the camera when they
+were measured; the first row is the real webcam. With a Live page open, a reading reached
+the page a median of 47 ms after its picture was taken from the camera (95%: 141 ms). The
+webcam's own delay before that is not in the figure. The live view asks for twelve looks
+a second and gets about ten on this machine.
+
+If that is more than you want to spend, `config.json` in the data directory has the
+dials: `live_fps` (Live page open, default 12), `live_fps_background` (default 5),
+`live_fps_empty` (default 2), `live_imgsz` (the size of the fast look, default 384), and
+`"live_enabled": false` switches the fast looks off altogether, which leaves the
+once-a-second tracker of before (about 40% of one core on the same laptop and webcam).
+
+That figure depends on one line. The maths library underneath keeps its worker threads
+spinning for a fifth of a second after every burst of work, waiting for more — and at one
+burst a second that was most of the CPU: the same command measured 131–155% of one core
+before `deskwatch tracker` told the library to let them sleep. If you set `KMP_BLOCKTIME`
+or `OMP_WAIT_POLICY` yourself, your value is kept.
+
+On macOS an earlier measurement, before the live view existed, was 20–25% of one core,
+about half of it simply the cost of having a webcam open there. Neither macOS nor Linux
+has been measured with the live view.
 
 ## Tests
 
@@ -352,7 +506,7 @@ which take ~120 ms per second.
 uv run pytest
 ```
 
-**267 tests, none of which need a camera or the YOLO models.** They cover the state
+**475 tests, none of which need a camera or the YOLO models.** They cover the state
 machine (flicker, backdating, minimum segments, both pause kinds, deterministic replay),
 posture geometry (including the head-and-shoulders webcam case, which was found by running
 against a real camera and finding it broke), the activity rules (every one of them,
@@ -361,17 +515,26 @@ the sleeper's own pixels (so a flickering TV across the room cannot mask sleep, 
 sleeper who rolls over is still asleep), rollups (DST days, midnight, tracker-off gaps,
 recolour-on-remap), crash recovery, the hotkey firing from a foreign thread, the entire
 web dashboard over HTTP (every route, the cross-origin request guard, deletion clipping
-midnight-crossing segments), the process lifecycle with real processes (the lock surviving
-a hard kill, `start` and `stop` across processes, a child that will not stop), and the
-privacy guarantee. CI runs the suite on macOS, Linux, and Windows.
+midnight-crossing segments, History agreeing with every day page it links to), which of
+two people is followed, a sleeper the camera loses sight of, deleting what the tracker
+still holds in memory, the clock being set back, the process lifecycle with real processes
+(the lock surviving a hard kill, `start` and `stop` across processes, a child that will
+not stop), the live view (head direction on a made-up head turned to known angles, looks
+that flicker at a limit, focus counted across glances, a reading travelling from the
+tracker to a browser over a real connection, the key that guards the feed, a deletion
+reaching an open page), and the privacy guarantee. CI runs the suite on macOS, Linux, and Windows.
 
 ---
 
 ## Not built, on purpose
 
 No face recognition or per-person tracking. No screen or app tracking. No audio, ever. No
-alerts or nudges. No cloud, no accounts, no mobile app. No emotion or attention detection.
-No "focus score".
+alerts or nudges. No cloud, no accounts, no mobile app. No emotion detection. No eye
+tracking.
+
+The Live page does measure where your head points and adds up the time it pointed at the
+screen. That is a fact about your head, not a score of your attention: it is shown as
+minutes and counts, never as a grade.
 
 **If you want to know whether desk time was work or browsing**, a camera fundamentally
 cannot tell you. The honest options are: label it yourself, or add a local screen tracker

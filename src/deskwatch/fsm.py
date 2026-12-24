@@ -18,6 +18,7 @@ from enum import Enum
 from .activities import Activity
 from .config import (
     AWAY_CONSECUTIVE_S,
+    AWAY_IGNORED_SIGHTING_TICKS,
     COMMIT_FRACTION,
     COVERED_CLEAR_TICKS,
     MIN_SEGMENT_S,
@@ -92,6 +93,13 @@ class FsmState:
 
     away_run_ticks: int = 0
     clear_run_ticks: int = 0
+
+    #: When the current absence began. Unlike run_starts[AWAY] it survives an
+    #: isolated sighting (see AWAY_IGNORED_SIGHTING_TICKS); None while someone
+    #: is there, or the camera is paused.
+    absence_since: float | None = None
+    #: Ticks in a row, up to now, on which someone was seen.
+    sighting_run: int = 0
 
     #: Running sum/count of confidence for the open segment, so the stored
     #: segment can report how sure we were.
@@ -230,6 +238,18 @@ def _record_tick(
     away_run = st.away_run_ticks + 1 if obs is Activity.AWAY else 0
     clear_run = 0 if obs is Control.COVERED else st.clear_run_ticks + 1
 
+    if obs is Activity.AWAY:
+        absence_since = st.absence_since if st.absence_since is not None else now
+        sighting_run = 0
+    elif state is Activity.PAUSED:
+        # Not looking is not the same as nobody being there.
+        absence_since, sighting_run = None, 0
+    else:
+        sighting_run = st.sighting_run + 1
+        absence_since = (
+            st.absence_since if sighting_run <= AWAY_IGNORED_SIGHTING_TICKS else None
+        )
+
     return replace(
         st,
         window=window,
@@ -238,6 +258,8 @@ def _record_tick(
         last_tick_utc=now,
         away_run_ticks=away_run,
         clear_run_ticks=clear_run,
+        absence_since=absence_since,
+        sighting_run=sighting_run,
         conf_sum=st.conf_sum + confidence,
         conf_n=st.conf_n + 1,
     )
@@ -320,15 +342,20 @@ def step(
     if win is not None:
         state, reason = win
         already = st.state is state and st.paused_reason is reason
-        # AWAY needs a full minute of unbroken absence on top of the window
-        # rule -- stepping out of frame for 20 s is not leaving.
+        # AWAY needs a full minute of absence on top of the window rule --
+        # stepping out of frame for 20 s is not leaving. The minute is counted
+        # from absence_since, so one isolated false sighting does not start it
+        # again (two in a row do: that is someone coming back).
+        absent_for = now - st.absence_since if st.absence_since is not None else 0.0
         away_ok = (
             state is not Activity.AWAY
             or st.state is None
-            or now - st.run_starts.get(Activity.AWAY, now) >= AWAY_CONSECUTIVE_S
+            or absent_for >= AWAY_CONSECUTIVE_S
         )
         if not already and away_ok:
             at = st.run_starts.get(state, now)
+            if state is Activity.AWAY and st.absence_since is not None:
+                at = st.absence_since
             st, more = _commit(st, state, reason, at, now)
             emitted += more
 
@@ -367,3 +394,64 @@ def flush(st: FsmState, now: float) -> tuple[FsmState, list[Segment]]:
         )
         st = replace(st, state=None, paused_reason=None, state_since=None)
     return st, emitted
+
+
+def _outside(seg: Segment, start: float, end: float) -> list[Segment]:
+    """The parts of `seg` that lie outside [start, end)."""
+    pieces: list[Segment] = []
+    if seg.start_utc < start:
+        pieces.append(replace(seg, end_utc=min(seg.end_utc, start)))
+    if seg.end_utc > end:
+        pieces.append(replace(seg, start_utc=max(seg.start_utc, end)))
+    return pieces
+
+
+def forget(
+    st: FsmState, start: float, end: float, now: float
+) -> tuple[FsmState, list[Segment]]:
+    """Drop whatever the machine still holds inside [start, end).
+
+    The user deleted that span. The stored segments are clipped by the database;
+    this does the same for the two segments that are not stored yet -- the
+    pending one and the one in progress -- so neither can come back later with
+    a start time from before the deletion. Returns the pieces that lie outside
+    the span, to be stored now.
+    """
+    emitted: list[Segment] = []
+    pending = st.pending
+    pending_hit = (
+        pending is not None and pending.start_utc < end and pending.end_utc > start
+    )
+    open_hit = (
+        st.state is not None
+        and st.state_since is not None
+        and st.state_since < end
+        and now > start
+    )
+    if not (pending_hit or open_hit):
+        return st, emitted
+
+    if pending is not None:
+        # Pending is only held back so that a blip after it can still be
+        # absorbed. Once anything around it is deleted, settle it as it stands.
+        emitted += _outside(pending, start, end)
+        st = replace(st, pending=None)
+
+    if not open_hit:
+        return st, emitted
+
+    if st.state_since < start:
+        emitted.append(
+            Segment(
+                start_utc=st.state_since,
+                end_utc=start,
+                state=st.state,
+                paused_reason=st.paused_reason,
+                confidence=st.mean_confidence,
+            )
+        )
+    if end <= now:
+        # The deleted span lies in the past: carry on from where it ends.
+        return replace(st, state_since=end), emitted
+    # It reaches the present. Start over on the next observation.
+    return FsmState(), emitted

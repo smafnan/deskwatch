@@ -31,6 +31,10 @@ def silence_ultralytics() -> None:
     """Kill telemetry, auto-update and settings sync. Must run before import."""
     os.environ.setdefault("YOLO_AUTOINSTALL", "false")
     os.environ.setdefault("YOLO_VERBOSE", "false")
+    # Ultralytics looks up two public DNS names when it is imported, to find
+    # out whether it is online. This tells it not to ask: nothing here needs
+    # the answer, and "no network after setup" has to include a DNS query.
+    os.environ.setdefault("YOLO_OFFLINE", "true")
     try:
         from ultralytics import settings
 
@@ -82,6 +86,16 @@ class Perception:
     def perceive(
         self, frame
     ) -> tuple[list[Person], list[PostureResult], list[DetectedObject]]:
+        """Everything, at full size: what the once-a-second record is built on."""
+        people, postures = self.pose(frame)
+        return people, postures, self.objects(frame)
+
+    def pose(
+        self, frame, imgsz: int | None = None
+    ) -> tuple[list[Person], list[PostureResult]]:
+        """People and their keypoints. `imgsz` shrinks the picture the model
+        looks at: someone sitting at a webcam fills the frame, and finding
+        them in a smaller picture is two to three times faster."""
         if self._pose is None:
             self.load()
 
@@ -89,8 +103,13 @@ class Perception:
         people: list[Person] = []
         postures: list[PostureResult] = []
 
+        size = {} if imgsz is None else {"imgsz": imgsz}
         pose_results = self._pose.predict(
-            frame, classes=[PERSON_CLASS_ID], conf=self.person_confidence, verbose=False
+            frame,
+            classes=[PERSON_CLASS_ID],
+            conf=self.person_confidence,
+            verbose=False,
+            **size,
         )
         if pose_results:
             r = pose_results[0]
@@ -119,13 +138,21 @@ class Perception:
                 )
                 people.append(person)
                 postures.append(classify_posture(person.keypoints, person.aspect))
+        return people, postures
 
+    def objects(self, frame, imgsz: int | None = None) -> list[DetectedObject]:
+        if self._objects is None:
+            self.load()
+
+        h, w = frame.shape[:2]
+        size = {} if imgsz is None else {"imgsz": imgsz}
         objects: list[DetectedObject] = []
         obj_results = self._objects.predict(
             frame,
             classes=list(OBJECT_CLASSES.keys()),
             conf=self.object_confidence,
             verbose=False,
+            **size,
         )
         if obj_results:
             for box in obj_results[0].boxes:
@@ -144,8 +171,7 @@ class Perception:
                         confidence=float(box.conf[0]),
                     )
                 )
-
-        return people, postures, objects
+        return objects
 
 
 def resolve_weights(data_dir: Path, name: str) -> Path | None:
