@@ -32,6 +32,14 @@
         <dd class="movement"><span class="meter" aria-hidden="true"><i id="move-bar"></i></span>
             <span id="move-text">still</span></dd>
       </div>
+      <div>
+        <dt>Eyes</dt>
+        <dd id="eyes-fact">Not read yet</dd>
+      </div>
+      <div>
+        <dt>Blinks</dt>
+        <dd id="blink-fact">Not counted yet</dd>
+      </div>
     </dl>
 
     <div class="now-controls">
@@ -49,16 +57,18 @@
   <figure class="stage" aria-label="A figure drawn from what the camera sees">
     <canvas id="stage" width="960" height="540"></canvas>
     <figcaption>
-      <span id="stage-note">A drawing made from body points, not a picture: the camera picture never
-        leaves the tracker. The small square shows where your head points. Inside its dashed box
-        counts as facing the screen.</span>
-      <span class="num" id="stage-rate"></span>
+      <span id="stage-note">A drawing, not a picture: the camera picture never leaves the tracker.
+        The body and hands are drawn from points, the face from eight numbers: where the head
+        and eyes point, how open each eye is, how open the mouth is. The small square shows
+        where you are looking; inside its dashed box counts as facing the screen.</span>
+      <span class="stage-meter"><span class="num" id="stage-rate"></span>
+        <span id="stage-engine"></span></span>
     </figcaption>
   </figure>
 
   <section class="tape" aria-labelledby="tape-title">
     <div class="row head">
-      <h2 id="tape-title">Where your head pointed</h2>
+      <h2 id="tape-title">Where you looked</h2>
       <span class="grow"></span>
       <div class="seg" role="group" aria-label="How much time to show">
         <button type="button" data-window="60" aria-pressed="false">1 min</button>
@@ -73,6 +83,7 @@
       <span class="key" data-counts="neutral"><span class="dot"></span>looking somewhere else</span>
       <span class="key" data-counts="wasted"><span class="dot"></span>phone in hand</span>
       <span class="key" data-counts="unknown"><span class="dot"></span>turned away or face hidden</span>
+      <span class="key"><span class="notch"></span>a notch: your eyes closed (a blink)</span>
       <span class="key">blank: nobody in view</span>
     </p>
   </section>

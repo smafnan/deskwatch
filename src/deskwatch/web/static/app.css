@@ -494,6 +494,10 @@ main:has(> .livepage) { max-width: 1360px; }
   font-size: 14px;
 }
 .stage figcaption .num { white-space: nowrap; }
+.stage-meter { display: flex; flex-direction: column; align-items: flex-end; flex: 0 0 auto; text-align: right; }
+.stage-meter #stage-engine { white-space: nowrap; }
+/* A blink on the tape: a notch cut out of the band. */
+.legend .notch { width: 3px; height: 9px; background: var(--well); box-shadow: 0 0 0 4px var(--productive); margin: 0 4px; }
 
 .tape h2 { margin: 0; }
 .tape .row.head { margin-bottom: 12px; }
@@ -561,6 +565,7 @@ select:focus-visible, summary:focus-visible {
   .now-state { min-height: 0; }
   .tape canvas { height: 240px; }
   .stage figcaption { flex-direction: column; gap: 4px; }
+  .stage-meter { align-items: flex-start; text-align: left; }
 }
 @media (max-width: 520px) {
   .tally .figures { grid-template-columns: 1fr; }

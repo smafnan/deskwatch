@@ -7,10 +7,11 @@ It works out what you're doing — at your desk, sleeping, praying, cooking, on 
 watching TV — and shows you a timeline of your day, split into productive, neutral, and
 wasted. You decide which is which.
 
-While you sit in front of it, the **Live** page follows you several times a second: a
-figure drawn from your body points, which way your head is turned, a phone in your hand,
-a hand at your face — and it writes down every look away and every phone pick-up to the
-second, so you can see how long you really stayed on the screen.
+While you sit in front of it, the **Live** page follows you up to thirty times a second:
+a figure drawn from your body points, with a face that blinks when you blink, looks where
+you look and opens its mouth when you do; your hands, finger by finger; a phone in your
+hand, a hand at your face, a thumbs up — and it writes down every look away and every
+phone pick-up to the second, so you can see how long you really stayed on the screen.
 
 It runs entirely on your machine. It **never writes a frame, an image, or a video to
 disk**, and once set up it **sends nothing off your computer**.
@@ -221,14 +222,24 @@ starting DeskWatch yourself, or starting the computer the next day, begins unpau
 `uv run deskwatch start --open` opens it. It shows, as it happens:
 
 - **What you are doing this instant**, in words: facing the screen, looking left, looking
-  down, on your phone, having a drink, turned away, nobody in view — and for how long.
-- **A figure drawn from your body points**, with a short trail behind every movement and
-  a beam for where your head points. It is a drawing, not video: the page is never sent a
-  picture, only numbers.
-- **The aim square**: a dot for where your head points. Inside the dashed box counts as
-  facing the screen; outside it a look counts as a look.
-- **A moving chart** of the last one, two or ten minutes: head left/right and up/down as
-  two pen lines, and under them a band showing what each second counted as.
+  down, eyes closed, on your phone, having a drink, turned away, nobody in view — and for
+  how long. Under it, whatever else is true: talking, yawning, a hand at your face, a
+  thumbs up.
+- **A figure drawn from your body points**, with a short trail behind every movement.
+  Its face is drawn from eight numbers — how the head is turned, where the eyes point,
+  how closed each eye is, how open the mouth is — so it blinks when you blink and glances
+  where you glance. Its hands are drawn from 21 points each, and a sign you hold up is
+  named beside the hand. A beam shows where you are looking when that is not the screen.
+  It is a drawing, not video: the page is never sent a picture, only numbers.
+- **Eyes and blinks**: whether your eyes are open, and how many times you blinked in the
+  last minute. When the face cannot be read (too far, too turned, covered) the page says
+  so, and the direction is taken from the head alone.
+- **The aim square**: a dot for where you are looking — head and eyes together when the
+  eyes can be read. Inside the dashed box counts as facing the screen; outside it a look
+  counts as a look.
+- **A moving chart** of the last one, two or ten minutes: looking left/right and up/down
+  as two pen lines, and under them a band showing what each second counted as, with a
+  notch cut into it every time your eyes closed.
 - **Today so far**: time focused, the longest stretch without looking away for more than
   three seconds, how often you looked away, how often you picked up the phone.
 - **Moments**: every one of those, newest first, timed to the second. `Download` gives
@@ -242,10 +253,13 @@ half an hour of work, a look away has to last many minutes before it is taken fo
 place to work. When you move your chair or the camera, press **I am facing my screen
 now** and it is right at once.
 
-Be clear about what this is. It is **where your head points**, worked out from five points
-on your face (nose, eyes, ears). It is not eye tracking: eyes that move while the head
-stays still are not seen. And "focused" means *facing the screen*, nothing more — the
-camera cannot tell work from a video.
+Be clear about what this is. It is **which way your head and eyes point**: the head from
+five points on your face (nose, eyes, ears), and, when the face is near and square enough
+to the camera, the eyes from a face model. It knows "eyes to the left", not which window
+or word they are on. And "focused" means *facing the screen*, nothing more — the camera
+cannot tell work from a video. Talking cannot be told from chewing, and none of the eye,
+mouth or hand readings has yet been checked against a person whose real behaviour was
+written down (see *Not built, on purpose*).
 
 ### Reading the dashboard
 
@@ -525,7 +539,10 @@ hand models on the processor:
 | Someone in view, Live page open | 29 | 66–74% of one core (8–9%) | 300 MB |
 
 One fast look takes about 10 ms from picture to reading: 5 for the pose model, 4 for the
-face, the rest for everything else. The once-a-second full look takes about 20 ms.
+face, the rest for everything else. The once-a-second full look takes about 20 ms. With a
+Live page open, a reading reached the page a median of 12 ms after its picture was handed
+over by the (stand-in) camera, 14 ms for 95% of them, and readings arrived a median of
+34 ms apart.
 
 All three rows are the real tracker loop and the real models with a still photograph
 standing in for the webcam, delivered thirty times a second the way a webcam delivers

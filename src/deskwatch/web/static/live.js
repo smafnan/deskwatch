@@ -1,13 +1,17 @@
 /* The Live page.
  *
  * It listens to one stream (/live/stream): a small message for every look the
- * tracker takes, a dozen a second. Each message is numbers -- body points,
- * head angles, labels. No picture. Three things are drawn from them:
+ * tracker takes, up to thirty a second. Each message is numbers -- body
+ * points, hand points, eight numbers about the face, labels. No picture.
+ * Three things are drawn from them:
  *
  *   the stage    a figure made of the body points, with a fading trail of
- *                where it just was and a beam for where the head points;
- *   the tape     a chart-recorder strip: head left/right and up/down as pen
- *                traces, and under them one band saying what each second was;
+ *                where it just was, a face that blinks, looks and speaks as
+ *                those eight numbers change, the hands, and a beam for where
+ *                the eyes point;
+ *   the tape     a chart-recorder strip: looking left/right and up/down as pen
+ *                traces, and under them one band saying what each second was,
+ *                notched wherever the eyes closed;
  *   the moments  the same thing in words, newest first.
  *
  * No library, no build step, nothing fetched from anywhere but this server.
@@ -24,6 +28,7 @@
     moveBar: $("move-bar"), moveText: $("move-text"),
     pause: $("pause-btn"), recentre: $("recentre-btn"), note: $("control-note"),
     stage: $("stage"), stageNote: $("stage-note"), stageRate: $("stage-rate"),
+    stageEngine: $("stage-engine"), eyes: $("eyes-fact"), blinks: $("blink-fact"),
     tape: $("tape"), moments: $("moments"), momentsEmpty: $("moments-empty"),
   };
   const LIMIT = { yaw: +root.dataset.yawLimit || 20, pitch: +root.dataset.pitchLimit || 16 };
@@ -37,6 +42,9 @@
   const runs = [];            // finished runs {track, kind, start, end}, oldest first
   const seenRuns = new Set();
   let past = {};              // kind -> "Looked left"
+  const blinkMarks = [];      // when the eyes closed, ms, oldest first
+  let eyesShut = false;
+  const EYE_SHUT = 0.6;       // the same line the tracker draws
   let windowS = 120;
   const KEEP_MS = 16 * 60 * 1000;
 
@@ -107,8 +115,14 @@
       samples.push({ t: m.t, yaw: m.yaw, pitch: m.pitch, gaze: m.gaze });
       const cutoff = m.t - KEEP_MS;
       while (samples.length && samples[0].t < cutoff) samples.shift();
+      // Every closing of the eyes becomes a notch on the tape.
+      const shut = !!m.face && Math.min(m.face.bl, m.face.br) >= EYE_SHUT;
+      if (shut && !eyesShut) blinkMarks.push(m.t);
+      eyesShut = shut;
+      while (blinkMarks.length && blinkMarks[0] < cutoff) blinkMarks.shift();
       aimFigure(m);
     } else {
+      eyesShut = false;
       figure.target = null;
     }
     if (m.forget && m.forget.length) { applyForgets(m.forget); refresh(); }
@@ -125,6 +139,9 @@
       const low = start ?? -Infinity, high = Math.min(end ?? Infinity, at);
       for (let i = samples.length - 1; i >= 0; i--) {
         if (samples[i].t >= low && samples[i].t <= high) samples.splice(i, 1);
+      }
+      for (let i = blinkMarks.length - 1; i >= 0; i--) {
+        if (blinkMarks[i] >= low && blinkMarks[i] <= high) { blinkMarks.splice(i, 1); changed = true; }
       }
       for (let i = runs.length - 1; i >= 0; i--) {
         const r = runs[i];
@@ -174,6 +191,8 @@
     if (phone >= 0) return ["On your phone", since(m.action_since[phone])];
     const drink = m.actions.indexOf("drinking");
     if (drink >= 0) return ["Having a drink", since(m.action_since[drink])];
+    const closed = m.actions.indexOf("eyes_closed");
+    if (closed >= 0) return ["Eyes closed", since(m.action_since[closed])];
     if (!m.calibrated && m.gaze === "screen")
       return ["Facing the screen", "Learning which way you usually face."];
     return [m.gaze_label, since(m.gaze_since)];
@@ -201,6 +220,7 @@
     if (m.watching) {
       m.actions.forEach((a, i) => {
         if (a === "phone" || (a === "drinking" && title === "Having a drink")) return;
+        if (a === "eyes_closed" && title === "Eyes closed") return;
         words.push(`${m.action_labels[i]}, ${span(Date.now() - m.action_since[i])}`);
       });
       if (m.actions.includes("phone") && m.gaze !== "absent") words.unshift(m.gaze_label);
@@ -229,6 +249,22 @@
 
     if (m.watching) setText(el.stageRate, `${m.fps.toFixed(0)} looks a second, ${m.ms} ms each`);
     else setText(el.stageRate, "");
+    setText(el.stageEngine, m.watching && m.engine ? m.engine.replace(/\(R\)|\(TM\)/g, "") : "");
+
+    // The eyes, and how often they blink.
+    const f = m.watching ? m.face : null;
+    if (!m.watching || m.gaze === "absent") {
+      setText(el.eyes, "Nobody to read");
+      setText(el.blinks, "Not counted");
+    } else if (!f) {
+      setText(el.eyes, "Not seen, so the head alone is read");
+      setText(el.blinks, "Not counted");
+    } else {
+      const l = f.bl >= EYE_SHUT, r = f.br >= EYE_SHUT;
+      setText(el.eyes, l && r ? "Closed" : l ? "Left eye closed" : r ? "Right eye closed" : "Open");
+      setText(el.blinks, m.blinks == null ? "Not counted at this speed"
+        : m.blinks === 1 ? "1 in the last minute" : `${m.blinks} in the last minute`);
+    }
 
     setText(el.pause, m.paused ? "Resume" : "Pause");
     el.pause.disabled = m.cam === "stopped";
@@ -356,17 +392,50 @@
   // ---- the stage ----------------------------------------------------------
   const BONES = [[5, 6], [5, 7], [7, 9], [6, 8], [8, 10], [5, 11], [6, 12], [11, 12],
                  [11, 13], [13, 15], [12, 14], [14, 16]];
-  const figure = { target: null, shown: null, trail: [], trailAt: 0, last: 0 };
+  // A hand: the wrist, then four joints for the thumb and each finger.
+  const HAND_BONES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8],
+                      [9, 10], [10, 11], [11, 12], [13, 14], [14, 15], [15, 16],
+                      [0, 17], [17, 18], [18, 19], [19, 20], [5, 9], [9, 13], [13, 17]];
+  const FINGERTIPS = [4, 8, 12, 16, 20];
+  const figure = { target: null, shown: null, trail: [], trailAt: 0, last: 0, hands: {}, face: null };
 
   function aimFigure(m) {
     figure.target = m.kp ? { kp: m.kp, aspect: m.aspect || 16 / 9, m } : null;
   }
 
+  /* The face's numbers glide like the body's points do, except the eyelids:
+     a blink is over in a tenth of a second and must not be smoothed away. */
+  function easeFace(f, k) {
+    if (!f) { figure.face = null; return; }
+    const s = figure.face;
+    if (!s) { figure.face = { ...f }; return; }
+    for (const key of ["yaw", "pitch", "roll", "ex", "ey", "mouth"]) s[key] += (f[key] - s[key]) * k;
+    const quick = Math.min(1, k * 3);
+    s.bl += (f.bl - s.bl) * quick;
+    s.br += (f.br - s.br) * quick;
+  }
+
+  function easeHands(list, k) {
+    const seen = {};
+    for (const h of list || []) {
+      if (!h.p || h.p.length !== 21) continue;
+      const key = h.s || "hand";
+      seen[key] = true;
+      const s = figure.hands[key];
+      if (!s) { figure.hands[key] = { p: h.p.map((q) => q.slice()), g: h.g }; continue; }
+      h.p.forEach((q, i) => { s.p[i][0] += (q[0] - s.p[i][0]) * k; s.p[i][1] += (q[1] - s.p[i][1]) * k; });
+      s.g = h.g;
+    }
+    for (const key of Object.keys(figure.hands)) if (!seen[key]) delete figure.hands[key];
+  }
+
   function easeFigure(now) {
     const t = figure.target;
-    if (!t) { figure.shown = null; figure.trail = []; return; }
+    if (!t) { figure.shown = null; figure.trail = []; figure.hands = {}; figure.face = null; return; }
     const dt = Math.min(0.1, (now - figure.last) / 1000);
     const k = reducedMotion.matches ? 1 : 1 - Math.exp(-dt / 0.055);
+    easeFace(t.m.face, k);
+    easeHands(t.m.hand_points, k);
     if (!figure.shown || figure.shown.length !== t.kp.length) {
       figure.shown = t.kp.map((p) => p.slice());
     } else {
@@ -448,7 +517,120 @@
     });
     drawBody(ctx, figure.shown, X, Y, 1, 3, true);
     drawHead(ctx, figure.shown, X, Y, fh, m);
+    drawHands(ctx, X, Y, m);
     drawAim(ctx, W, m);
+  }
+
+  /* The hands: 21 points each, finer than the body so the fingers read. A
+     sign the tracker has named is written beside the hand that makes it. */
+  function drawHands(ctx, X, Y, m) {
+    for (const hand of Object.values(figure.hands)) {
+      const P = hand.p.map((q) => [X(q[0]), Y(q[1])]);
+      ctx.strokeStyle = ink.line;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (const [a, b] of HAND_BONES) { ctx.moveTo(P[a][0], P[a][1]); ctx.lineTo(P[b][0], P[b][1]); }
+      ctx.stroke();
+      const named = hand.g && m.actions && m.actions.includes(hand.g);
+      ctx.fillStyle = named ? ink.signal : ink.well;
+      ctx.strokeStyle = named ? ink.signal : ink.line;
+      ctx.lineWidth = 1.5;
+      for (const i of FINGERTIPS) {
+        ctx.beginPath();
+        ctx.arc(P[i][0], P[i][1], 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      if (named) {
+        const label = m.action_labels[m.actions.indexOf(hand.g)];
+        const top = Math.min(...P.map((q) => q[1]));
+        const midX = P.reduce((sum, q) => sum + q[0], 0) / P.length;
+        ctx.font = `600 15px ${ink.font}`;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "bottom";
+        const w = ctx.measureText(label).width + 14;
+        ctx.fillStyle = ink.well;
+        ctx.globalAlpha = 0.88;
+        ctx.fillRect(midX - w / 2, top - 34, w, 24);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = ink.signal;
+        ctx.fillText(label, midX, top - 14);
+      }
+    }
+  }
+
+  /* The face, from eight numbers: three for how the head is turned, two for
+     the eyes, one for each eyelid, one for the mouth. Drawn mirrored like the
+     rest of the figure: your left eye is the one on the left. */
+  function drawFace(ctx, centre, r, f, away) {
+    const rad = (deg) => deg * Math.PI / 180;
+    const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
+    const turn = Math.sin(rad(clamp(f.yaw, 60))), nod = Math.sin(rad(clamp(f.pitch, 45)));
+    const narrow = Math.cos(rad(clamp(f.yaw, 60)));
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(centre[0], centre[1], r - 1.5, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.translate(centre[0], centre[1]);
+    ctx.rotate(-rad(clamp(f.roll, 45)));
+    // Nearer features slide further as the head turns: that is what makes a
+    // flat drawing look turned.
+    const at = (x, y, depth) => [x * narrow - turn * r * depth, y + nod * r * depth];
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = ink.line;
+    ctx.lineWidth = Math.max(1.5, r * 0.045);
+
+    const eyeW = r * 0.25 * Math.max(0.55, narrow), eyeH = r * 0.155;
+    const dart = [-clamp(f.ex / 30, 1) * eyeW * 0.55, clamp(f.ey / 25, 1) * eyeH * 0.5];
+    for (const [side, shutBy] of [[-1, f.bl], [1, f.br]]) {
+      const [ex, ey] = at(side * r * 0.39, -r * 0.14, 0.5);
+      const open = Math.max(0, 1 - shutBy / 0.75);  // fully drawn shut a little before 1
+      if (open < 0.12) {
+        // A closed eye: the lid, as one curved line.
+        ctx.beginPath();
+        ctx.moveTo(ex - eyeW, ey);
+        ctx.quadraticCurveTo(ex, ey + eyeH * 0.7, ex + eyeW, ey);
+        ctx.stroke();
+        continue;
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(ex, ey, eyeW, eyeH * open, 0, 0, Math.PI * 2);
+      ctx.fillStyle = ink.well;
+      ctx.fill();
+      ctx.stroke();
+      ctx.clip();
+      ctx.fillStyle = away ? ink.signal : ink.line;
+      ctx.beginPath();
+      ctx.arc(ex + dart[0], ey + dart[1], eyeH * 0.74, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // The nose: a short stroke, the feature that slides furthest.
+    const [nx, ny] = at(0, r * 0.12, 0.85);
+    ctx.beginPath();
+    ctx.moveTo(nx, ny - r * 0.12);
+    ctx.lineTo(nx - turn * r * 0.08, ny + r * 0.06);
+    ctx.stroke();
+
+    // The mouth: a line when shut, opening as the jaw drops.
+    const [mx, my] = at(0, r * 0.5, 0.55);
+    const mouthW = r * 0.26 * Math.max(0.55, narrow), gap = clamp(f.mouth, 1) * r * 0.24;
+    ctx.beginPath();
+    if (gap < r * 0.025) {
+      ctx.moveTo(mx - mouthW, my);
+      ctx.quadraticCurveTo(mx, my + r * 0.05, mx + mouthW, my);
+    } else {
+      ctx.ellipse(mx, my + gap * 0.5, mouthW * (1 - 0.25 * Math.min(1, gap / (r * 0.24))), gap, 0, 0, Math.PI * 2);
+      ctx.fillStyle = ink.well;
+      ctx.fill();
+    }
+    ctx.stroke();
+    ctx.restore();
   }
 
   /* The aim square, top right: where the head points, as a dot on a target.
@@ -574,6 +756,7 @@
     radius = Math.max(radius, fh * 0.03);
 
     const away = m.gaze !== "screen";
+    const face = radius >= 16 ? figure.face : null;  // too small a head has no room for one
     ctx.lineWidth = 3;
     ctx.strokeStyle = ink.line;
     ctx.fillStyle = ink.well;
@@ -581,6 +764,7 @@
     ctx.arc(centre[0], centre[1], radius, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+    if (face) drawFace(ctx, centre, radius, face, away);
 
     // The beam: which way the head points. Short and round when it points at
     // the screen (at you); long and coloured when it points somewhere else.
@@ -597,12 +781,15 @@
       ctx.stroke();
       ctx.setLineDash([]);
     } else if (size < 0.14) {
-      ctx.beginPath();
-      ctx.arc(centre[0], centre[1], radius * 0.2, 0, Math.PI * 2);
-      ctx.fill();
+      if (!face) {
+        ctx.beginPath();
+        ctx.arc(centre[0], centre[1], radius * 0.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     } else {
       const n = Math.hypot(vx, vy), ux = vx / n, uy = vy / n;
-      const from = radius * 0.2, to = radius * (1.15 + 3.4 * size);
+      // With a face drawn the beam starts at the edge of the head, clear of it.
+      const from = radius * (face ? 1.12 : 0.2), to = radius * (1.15 + 3.4 * size);
       const half = radius * (0.1 + 0.5 * size);
       const tip = [centre[0] + ux * to, centre[1] + uy * to];
       const g = ctx.createLinearGradient(centre[0], centre[1], tip[0], tip[1]);
@@ -708,6 +895,17 @@
       } else if (r.kind === "phone") {
         ctx.fillStyle = ink.bad;
         ctx.fillRect(x1, by - 7, w, 5);
+      }
+    }
+    // A notch cut into the top of the band wherever the eyes closed. At ten
+    // minutes across they would run together, so they are left off.
+    if (windowS <= 120) {
+      ctx.fillStyle = ink.well;
+      for (const t of blinkMarks) {
+        if (t < now - span_ms) continue;
+        const px = x(t);
+        if (px < gutter || px > W - right) continue;
+        ctx.fillRect(Math.round(px) - 1, by, 2.5, Math.round(bh * 0.55));
       }
     }
     ctx.fillStyle = ink.soft;
